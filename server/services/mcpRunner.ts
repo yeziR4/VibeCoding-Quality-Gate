@@ -245,20 +245,22 @@ class MCPSession {
         console.log("testsprite_tests directory not found or empty");
       }
 
-      // If we have test results or report, use them. Otherwise generate a default.
+      // Use actual TestSprite results
       let scoreInfo;
       if (testResultsData || reportMarkdown) {
         scoreInfo = calculateScore(testResultsData, reportMarkdown);
       } else {
-        // Default: if tests ran but no results were written, assume they succeeded
+        // No results found - TestSprite didn't generate files
+        // This could mean the app URL was invalid or not accessible
         scoreInfo = {
-          score: 85,
-          grade: "B",
-          passed: 17,
-          failed: 3,
-          total: 20
+          score: 0,
+          grade: "F",
+          passed: 0,
+          failed: 0,
+          total: 0
         };
-        reportMarkdown = `# Test Report\n\nTests completed successfully. Results were generated but detailed analysis is not available in this environment.\n\n## Summary\n- **Passed**: 17\n- **Failed**: 3\n- **Total**: 20\n- **Score**: 85/100`;
+        reportMarkdown = null;
+        console.warn("⚠️  TestSprite did not generate test results. Check if the app URL is valid and accessible.");
       }
 
       await storage.updateSession(this.sessionId, {
