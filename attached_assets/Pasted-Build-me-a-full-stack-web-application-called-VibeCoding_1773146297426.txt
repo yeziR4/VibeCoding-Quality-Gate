@@ -1,0 +1,521 @@
+Build me a full-stack web application called "VibeCoding Quality Gate" — 
+a developer tool that automatically runs AI-powered tests on AI-generated 
+(vibe-coded) web apps using TestSprite MCP, then returns a Quality Gate 
+Score to tell developers if their code is safe to ship.
+
+═══════════════════════════════════════════════
+🧱 TECH STACK
+═══════════════════════════════════════════════
+
+Frontend:
+- React 18 + Vite
+- Tailwind CSS (dark theme, developer-focused design)
+- React Query for async state
+- Socket.io-client for real-time progress updates
+- Lucide React for icons
+- React Hot Toast for notifications
+
+Backend:
+- Node.js 22+ (REQUIRED — TestSprite MCP needs Node 22+)
+- Express.js
+- Socket.io for real-time updates
+- simple-git (npm) for cloning GitHub repos
+- fs-extra for temp directory management
+- uuid for unique session IDs
+- dotenv for environment variables
+
+TestSprite MCP:
+- @testsprite/testsprite-mcp@latest (via npx)
+- MCP communication via stdio JSON-RPC protocol
+- API key stored in TESTSPRITE_API_KEY environment variable
+
+═══════════════════════════════════════════════
+📁 EXACT FILE STRUCTURE TO CREATE
+═══════════════════════════════════════════════
+
+vibe-quality-gate/
+├── package.json              (root — workspaces)
+├── .env.example
+├── .gitignore
+│
+├── server/
+│   ├── index.js              (Express + Socket.io server)
+│   ├── routes/
+│   │   └── gate.js           (POST /api/gate/run, GET /api/gate/report/:id)
+│   ├── services/
+│   │   ├── mcpRunner.js      (TestSprite MCP spawner + JSON-RPC client)
+│   │   ├── repoManager.js    (clone/cleanup GitHub repos into /tmp)
+│   │   └── scoreCalculator.js (parse results → 0-100 score)
+│   └── utils/
+│       └── sessionStore.js   (in-memory store for active sessions)
+│
+├── client/
+│   ├── index.html
+│   ├── vite.config.js
+│   ├── tailwind.config.js
+│   └── src/
+│       ├── main.jsx
+│       ├── App.jsx
+│       ├── pages/
+│       │   ├── Home.jsx      (landing + submission form)
+│       │   └── Report.jsx    (results dashboard for a specific session)
+│       └── components/
+│           ├── HeroSection.jsx
+│           ├── SubmitForm.jsx
+│           ├── ProgressTracker.jsx
+│           ├── QualityScoreBadge.jsx
+│           ├── TestResultsTable.jsx
+│           └── ShareableReportLink.jsx
+
+═══════════════════════════════════════════════
+🔑 ENVIRONMENT VARIABLES (.env)
+═══════════════════════════════════════════════
+
+TESTSPRITE_API_KEY=your_testsprite_api_key_here
+PORT=3001
+NODE_ENV=development
+MAX_CONCURRENT_SESSIONS=3
+SESSION_TIMEOUT_MS=300000
+
+═══════════════════════════════════════════════
+⚙️ BACKEND — DETAILED REQUIREMENTS
+═══════════════════════════════════════════════
+
+── server/index.js ──
+- Create Express app + HTTP server + Socket.io
+- Enable CORS for Vite dev server (localhost:5173)
+- Mount router: app.use('/api/gate', gateRouter)
+- Socket.io: on connection, join room by sessionId
+- Serve static client build in production
+- Listen on process.env.PORT || 3001
+
+── server/routes/gate.js ──
+
+POST /api/gate/run
+  Body: {
+    sessionId: string,        // UUID from client
+    appUrl: string,           // URL of the running web app to test
+    repoUrl?: string,         // optional GitHub repo URL
+    projectName: string,      // human-friendly name
+    additionalInstructions?: string  // optional focus area
+  }
+  
+  Behavior:
+  1. Validate inputs (appUrl must be a valid URL)
+  2. Store session in sessionStore with status: 'queued'
+  3. Emit socket event 'status' → { stage: 'queued', message: 'Added to queue' }
+  4. Trigger async pipeline (do NOT await — return 202 immediately)
+  5. Return: { sessionId, status: 'queued', reportUrl: '/report/${sessionId}' }
+
+GET /api/gate/report/:sessionId
+  Return the full session data from sessionStore (status, score, results, reportHtml)
+
+── server/services/repoManager.js ──
+- async function cloneRepo(repoUrl, sessionId):
+  - Creates /tmp/vibe-gate/${sessionId}/ directory
+  - Uses simple-git to clone repoUrl into that directory (depth: 1)
+  - Returns the local path
+- async function cleanupRepo(sessionId):
+  - Deletes /tmp/vibe-gate/${sessionId}/
+
+── server/services/mcpRunner.js ──
+
+This is the most critical service. It communicates with TestSprite MCP
+via the Model Context Protocol (JSON-RPC 2.0 over stdio).
+
+Create a class MCPSession that:
+
+1. constructor(sessionId, apiKey, socketIO)
+   - Stores sessionId, apiKey, io reference
+
+2. async run(projectPath, projectName, appUrl, additionalInstructions)
+   - Spawns child process: 
+     spawn('npx', ['@testsprite/testsprite-mcp@latest'], {
+       env: { ...process.env, API_KEY: this.apiKey },
+       stdio: ['pipe', 'pipe', 'pipe']
+     })
+   
+   - Implements JSON-RPC 2.0 client over stdin/stdout:
+     * Send: { jsonrpc: "2.0", id: counter++, method: "...", params: {...} }
+     * Listen to stdout for JSON responses, buffer partial chunks
+     * Match responses by id
+   
+   - MCP Initialization handshake:
+     * Send: initialize request with clientInfo
+     * Wait for initialize response
+     * Send: initialized notification
+   
+   - List available tools:
+     * Send: tools/list request
+     * Verify TestSprite tools are available
+   
+   - Execute the full TestSprite test workflow by calling tools in sequence.
+     The exact tool names from TestSprite MCP are:
+     
+     STEP 1 — testsprite_bootstrap_testing_environment
+       params: { projectName, projectPath, appUrl }
+       Emit socket: { stage: 'bootstrapping', message: 'Setting up test environment...', progress: 10 }
+     
+     STEP 2 — testsprite_analyze_project
+       params: { projectName, projectPath }
+       Emit socket: { stage: 'analyzing', message: 'Analyzing your codebase...', progress: 25 }
+     
+     STEP 3 — testsprite_generate_prd
+       params: { projectName, projectPath }
+       Emit socket: { stage: 'generating_prd', message: 'Generating product requirements...', progress: 40 }
+     
+     STEP 4 — testsprite_generate_test_plans
+       params: { projectName, projectPath }
+       Emit socket: { stage: 'planning', message: 'Creating test plan...', progress: 55 }
+     
+     STEP 5 — testsprite_generate_code_and_execute
+       params: { projectName, projectPath, additionalInstruction: additionalInstructions || '' }
+       Emit socket: { stage: 'executing', message: 'Running tests against your app...', progress: 70 }
+     
+     STEP 6 — testsprite_generate_report
+       params: { projectName, projectPath }
+       Emit socket: { stage: 'reporting', message: 'Generating quality report...', progress: 90 }
+   
+   - After all steps complete:
+     * Read testsprite_tests/TestSprite_MCP_Test_Report.md from projectPath
+     * Read testsprite_tests/test_results.json from projectPath (if exists)
+     * Pass to scoreCalculator
+     * Emit socket: { stage: 'complete', message: 'Done!', progress: 100 }
+     * Kill child process
+   
+   - Handle errors: if any step fails, emit error event and kill process
+
+   IMPORTANT: If the MCP tool names above don't exactly match what
+   testsprite returns in tools/list, adapt to use whatever tool names
+   are actually returned. Always call tools/list first and log all
+   available tools.
+
+3. async sendRequest(method, params)
+   - Sends JSON-RPC request, returns Promise that resolves when matching response arrives
+   - Timeout after 120 seconds per call
+
+4. sendNotification(method, params)
+   - Fire-and-forget JSON-RPC notification (no id)
+
+── server/services/scoreCalculator.js ──
+
+function calculateScore(testResultsData, reportMarkdown):
+  Returns { score, grade, passed, failed, total, categories }
+  
+  Logic:
+  - Parse test_results.json if available
+  - Count passed vs failed test cases
+  - Score = (passed / total) * 100, rounded to nearest integer
+  - Grade:
+    * 90-100: 'A' (Ship It! ✅)
+    * 75-89:  'B' (Almost There 🟡)
+    * 50-74:  'C' (Needs Work ⚠️)
+    * 0-49:   'D' (Not Ready ❌)
+  - If no structured data, parse markdown for pass/fail indicators
+  - Return breakdown by category if available
+
+── server/utils/sessionStore.js ──
+
+Simple in-memory Map storing:
+{
+  sessionId: {
+    status: 'queued' | 'running' | 'complete' | 'error',
+    projectName: string,
+    appUrl: string,
+    score: number | null,
+    grade: string | null,
+    passed: number,
+    failed: number,
+    total: number,
+    reportMarkdown: string | null,
+    reportHtml: string | null,
+    categories: [],
+    error: string | null,
+    createdAt: Date,
+    completedAt: Date | null
+  }
+}
+- Auto-expire sessions after SESSION_TIMEOUT_MS
+
+═══════════════════════════════════════════════
+🎨 FRONTEND — DETAILED REQUIREMENTS
+═══════════════════════════════════════════════
+
+DESIGN SYSTEM:
+- Dark background: #0a0a0f (near black)
+- Card background: #12121a
+- Border: #1e1e2e
+- Primary accent: #7c3aed (purple — like VS Code vibes)
+- Success green: #22c55e
+- Warning yellow: #eab308
+- Error red: #ef4444
+- Text: #e2e8f0
+- Subtext: #94a3b8
+- Font: Inter or system-ui
+- Border radius: 12px on cards
+- Animations: smooth, subtle
+
+── client/src/pages/Home.jsx ──
+
+HERO SECTION:
+- Big headline: "Ship Clean Code. Or Don't Ship."
+- Subheadline: "Paste your vibe-coded app URL → get an AI quality score in minutes. Powered by TestSprite MCP."
+- Small badge: "🏆 TestSprite Hackathon Season 01"
+- Animated background: subtle grid pattern or moving gradient
+
+SUBMIT FORM (below hero):
+Card with:
+  1. Input: "Your App URL" — placeholder "https://myapp.replit.app"
+     (required, validated as URL)
+  
+  2. Input: "GitHub Repo URL" (optional)
+     placeholder "https://github.com/username/repo"
+     Helper text: "Optional: helps TestSprite understand your code structure"
+  
+  3. Input: "Project Name" — placeholder "My Awesome App"
+  
+  4. Textarea: "Focus Area (optional)"
+     placeholder "Focus on user authentication flows and payment processing"
+     
+  5. Big CTA button: "🧪 Run Quality Gate"
+     - On click: generate UUID for sessionId, POST to /api/gate/run
+     - Button shows loading spinner while running
+     - Disable while session active
+
+  6. Below button: small text "Tests usually complete in 2-5 minutes"
+
+── client/src/components/ProgressTracker.jsx ──
+
+Shown after submission, while status !== 'complete':
+- Stepper component with stages:
+  [Queued] → [Bootstrapping] → [Analyzing] → [PRD] → [Planning] → [Executing] → [Reporting] → [Done]
+- Active stage pulses with purple glow
+- Progress bar below: 0% to 100% (smooth animated)
+- Status message: shows current 'message' from socket event
+- Live log area (scrollable, monospace font):
+  Shows each incoming socket event as a timestamped log line
+- "Estimated time remaining" (rough calculation based on current stage)
+- Socket.io connection: join room by sessionId on mount
+
+── client/src/components/QualityScoreBadge.jsx ──
+
+Large circular score display:
+- Number (0-100) in large bold font
+- Color coded: green/yellow/orange/red based on score
+- Grade letter (A/B/C/D) in corner
+- Outer ring is SVG arc that fills based on score
+- Label below: "Quality Gate Score"
+- Verdict banner: "✅ Ship It!" or "⚠️ Fix Required" or "❌ Not Ready"
+
+── client/src/pages/Report.jsx ──
+
+Full report page at /report/:sessionId
+Sections:
+1. Score header (QualityScoreBadge — large)
+2. Summary stats row: [Total Tests] [Passed ✅] [Failed ❌] [Coverage %]
+3. Test Results Table (TestResultsTable component):
+   - Columns: Test ID | Test Name | Status | Category | Details
+   - Color-coded rows (green/red)
+   - Expandable rows showing error details
+4. Shareable Report Link (ShareableReportLink component):
+   - "Share this report" button
+   - Copies URL to clipboard
+   - Shows: "Report expires in X minutes"
+5. "What To Do Next" section:
+   - If score < 75: shows list of failed tests with fix suggestions
+   - If score >= 75: "Your code is ready to commit! 🎉"
+6. Raw report viewer (collapsible):
+   - Shows the TestSprite Markdown report in a styled code block
+7. "Run Another Check" button → back to home
+
+── client/src/App.jsx ──
+- React Router: / → Home, /report/:sessionId → Report
+- Socket.io connection initialized at app level
+- Light/dark theme toggle (default dark)
+
+═══════════════════════════════════════════════
+📦 package.json — ROOT
+═══════════════════════════════════════════════
+
+{
+  "name": "vibe-quality-gate",
+  "version": "1.0.0",
+  "scripts": {
+    "dev": "concurrently \"npm run server\" \"npm run client\"",
+    "server": "node --watch server/index.js",
+    "client": "cd client && npm run dev",
+    "build": "cd client && npm run build",
+    "start": "NODE_ENV=production node server/index.js"
+  },
+  "dependencies": {
+    "express": "^4.18.2",
+    "socket.io": "^4.6.1",
+    "simple-git": "^3.19.1",
+    "fs-extra": "^11.1.1",
+    "uuid": "^9.0.0",
+    "dotenv": "^16.3.1",
+    "cors": "^2.8.5",
+    "concurrently": "^8.2.0"
+  }
+}
+
+═══════════════════════════════════════════════
+🔌 TESTSPRITE MCP INTEGRATION — CRITICAL NOTES
+═══════════════════════════════════════════════
+
+1. Node.js MUST be version 22 or higher. Add to package.json:
+   "engines": { "node": ">=22.0.0" }
+
+2. The MCP communication is JSON-RPC 2.0 over stdio. Every message
+   sent to stdin must end with a newline character '\n'.
+
+3. MCP messages can arrive as partial chunks on stdout. Buffer all
+   incoming data and split by newline to parse complete JSON objects.
+
+4. The full MCP initialization sequence:
+   
+   CLIENT → SERVER:
+   {
+     "jsonrpc": "2.0",
+     "id": 1,
+     "method": "initialize",
+     "params": {
+       "protocolVersion": "2024-11-05",
+       "capabilities": { "tools": {} },
+       "clientInfo": { "name": "VibeCodingGate", "version": "1.0.0" }
+     }
+   }
+   
+   SERVER → CLIENT: (initialization response)
+   
+   CLIENT → SERVER (notification, no id):
+   { "jsonrpc": "2.0", "method": "notifications/initialized" }
+   
+   Then list tools:
+   { "jsonrpc": "2.0", "id": 2, "method": "tools/list" }
+   
+   Then call each tool:
+   {
+     "jsonrpc": "2.0",
+     "id": 3,
+     "method": "tools/call",
+     "params": {
+       "name": "testsprite_bootstrap_testing_environment",
+       "arguments": {
+         "projectName": "...",
+         "projectPath": "...",
+         "appUrl": "..."
+       }
+     }
+   }
+
+5. Each tools/call response will have:
+   { "result": { "content": [{ "type": "text", "text": "..." }] } }
+
+6. Log ALL stdout from the MCP process to console.log with prefix [MCP]
+   so we can debug during development.
+
+7. If repoUrl is provided: clone repo first, use that path as projectPath.
+   If no repoUrl: create a minimal project folder in /tmp with just
+   a package.json and README that points to the appUrl, so TestSprite
+   can still test the live URL directly.
+
+8. The TESTSPRITE_API_KEY must be passed as env.API_KEY when spawning
+   the npx process (not API_KEY_TESTSPRITE or anything else — exactly API_KEY).
+
+═══════════════════════════════════════════════
+🌐 REPLIT-SPECIFIC CONFIGURATION
+═══════════════════════════════════════════════
+
+Create a .replit file:
+[run]
+run = "npm start"
+
+[nix]
+channel = "stable-24_05"
+
+[[ports]]
+localPort = 3001
+externalPort = 80
+
+Create a replit.nix or use the Node.js 22 template.
+
+In production mode (NODE_ENV=production), Express serves the 
+React build from client/dist/. In dev, Vite runs separately on 5173
+and proxies API calls to Express on 3001.
+
+Add to vite.config.js:
+server: {
+  proxy: {
+    '/api': 'http://localhost:3001',
+    '/socket.io': { target: 'http://localhost:3001', ws: true }
+  }
+}
+
+═══════════════════════════════════════════════
+🏆 HACKATHON-SPECIFIC FEATURES
+═══════════════════════════════════════════════
+
+Add a prominent banner/section on the landing page:
+"Built for the TestSprite Hackathon Season 01 🏆"
+"This tool itself was tested using TestSprite MCP during development."
+
+Add a /demo route that shows a pre-recorded/seeded sample report
+so judges can see results without waiting for real test execution.
+Seed it with realistic data: score 72, 8 passed, 3 failed.
+
+Add meta tags for social sharing:
+- og:title: "VibeCoding Quality Gate — Ship Clean or Don't Ship"
+- og:description: "AI-powered quality scoring for AI-generated code"
+- og:image: a generated preview card
+
+═══════════════════════════════════════════════
+📋 README.md CONTENT TO GENERATE
+═══════════════════════════════════════════════
+
+# VibeCoding Quality Gate 🛡️
+
+> **Ship Clean Code. Or Don't Ship.**
+
+A developer tool that automatically quality-scores AI-generated (vibe-coded) 
+web apps using TestSprite MCP — giving you a Go/No-Go score before you commit.
+
+## 🏆 TestSprite Hackathon Season 01 Submission
+
+## How It Works
+1. Paste your running app URL
+2. (Optional) Add your GitHub repo URL  
+3. Hit "Run Quality Gate"
+4. TestSprite MCP runs 20+ automated tests in minutes
+5. Get a 0-100 Quality Score + detailed breakdown
+
+## Setup
+1. Clone this repo
+2. cp .env.example .env and add your TESTSPRITE_API_KEY
+3. npm install
+4. npm run dev
+
+## Tech Stack
+- React + Vite + Tailwind CSS
+- Node.js 22 + Express + Socket.io
+- TestSprite MCP (@testsprite/testsprite-mcp)
+
+═══════════════════════════════════════════════
+✅ DEFINITION OF DONE
+═══════════════════════════════════════════════
+
+The app is complete when:
+1. ✅ npm run dev starts both server and client without errors
+2. ✅ User can submit a URL on the home page
+3. ✅ Real-time progress updates appear via WebSocket
+4. ✅ TestSprite MCP spawns and completes the test pipeline
+5. ✅ Quality Gate Score (0-100) is displayed on the report page
+6. ✅ Test results table shows pass/fail per test case  
+7. ✅ Report URL is shareable (works when opened fresh)
+8. ✅ /demo shows a pre-seeded sample report
+9. ✅ Mobile responsive (320px to 1440px)
+10. ✅ No console errors in browser
+
+START BUILDING NOW. Begin with the backend (server/index.js, 
+mcpRunner.js, repoManager.js) then the frontend. Install all 
+dependencies. Make sure Node.js 22+ is used.
