@@ -34,7 +34,7 @@ class MCPSession {
         });
 
         this.childProcess.stderr.on("data", (data: Buffer) => {
-          console.error(`[MCP STDERR] ${data.toString()}`);
+          console.error(`[MCP STDERR] ${data.toString().trim()}`);
         });
 
         this.childProcess.on("error", (err: Error) => {
@@ -55,48 +55,76 @@ class MCPSession {
 
         this.sendNotification("initialized", {});
 
-        // Fetch tools to check availability
+        // List tools and adapt to whatever is actually available
         const toolsResponse: any = await this.sendRequest("tools/list", {});
-        console.log("Available tools:", JSON.stringify(toolsResponse?.tools?.map((t:any) => t.name)));
+        const availableTools: string[] = (toolsResponse?.tools || []).map((t: any) => t.name);
+        console.log("Available tools:", JSON.stringify(availableTools));
 
-        // STEP 1
+        const hasTool = (name: string) => availableTools.includes(name);
+
+        // STEP 1 — Bootstrap
         this.emitStatus("bootstrapping", "Setting up test environment...", 10);
-        await this.callTool("testsprite_bootstrap_testing_environment", { projectName, projectPath, appUrl });
+        const bootstrapTool = hasTool("testsprite_bootstrap")
+          ? "testsprite_bootstrap"
+          : "testsprite_bootstrap_testing_environment";
+        await this.callTool(bootstrapTool, { projectName, projectPath, appUrl });
 
-        // STEP 2
+        // STEP 2 — Analyze
         this.emitStatus("analyzing", "Analyzing your codebase...", 25);
-        await this.callTool("testsprite_analyze_project", { projectName, projectPath });
+        if (hasTool("testsprite_generate_code_summary")) {
+          await this.callTool("testsprite_generate_code_summary", { projectName, projectPath });
+        } else if (hasTool("testsprite_analyze_project")) {
+          await this.callTool("testsprite_analyze_project", { projectName, projectPath });
+        }
 
-        // STEP 3
+        // STEP 3 — PRD
         this.emitStatus("generating_prd", "Generating product requirements...", 40);
-        await this.callTool("testsprite_generate_prd", { projectName, projectPath });
+        const prdTool = hasTool("testsprite_generate_standardized_prd")
+          ? "testsprite_generate_standardized_prd"
+          : "testsprite_generate_prd";
+        await this.callTool(prdTool, { projectName, projectPath });
 
-        // STEP 4
+        // STEP 4 — Test Plans
         this.emitStatus("planning", "Creating test plan...", 55);
-        await this.callTool("testsprite_generate_test_plans", { projectName, projectPath });
+        if (hasTool("testsprite_generate_frontend_test_plan")) {
+          await this.callTool("testsprite_generate_frontend_test_plan", { projectName, projectPath });
+        }
+        if (hasTool("testsprite_generate_backend_test_plan")) {
+          await this.callTool("testsprite_generate_backend_test_plan", { projectName, projectPath });
+        }
+        if (hasTool("testsprite_generate_test_plans")) {
+          await this.callTool("testsprite_generate_test_plans", { projectName, projectPath });
+        }
 
-        // STEP 5
+        // STEP 5 — Execute
         this.emitStatus("executing", "Running tests against your app...", 70);
-        await this.callTool("testsprite_generate_code_and_execute", { 
-          projectName, 
-          projectPath, 
-          additionalInstruction: additionalInstructions || "" 
+        await this.callTool("testsprite_generate_code_and_execute", {
+          projectName,
+          projectPath,
+          additionalInstruction: additionalInstructions || ""
         });
 
-        // STEP 6
+        // STEP 6 — Report
         this.emitStatus("reporting", "Generating quality report...", 90);
-        await this.callTool("testsprite_generate_report", { projectName, projectPath });
+        const reportTool = hasTool("testsprite_open_test_result_dashboard")
+          ? "testsprite_open_test_result_dashboard"
+          : hasTool("testsprite_generate_report")
+            ? "testsprite_generate_report"
+            : null;
+        if (reportTool) {
+          await this.callTool(reportTool, { projectName, projectPath });
+        }
 
-        // Parse Results
+        // Parse results
         await this.finalizeResults(projectPath);
 
         this.emitStatus("complete", "Done!", 100);
         resolve();
       } catch (error: any) {
         console.error("Pipeline Error:", error);
-        await storage.updateSession(this.sessionId, { 
-          status: "error", 
-          error: error?.message || "Unknown error" 
+        await storage.updateSession(this.sessionId, {
+          status: "error",
+          error: error?.message || "Unknown error"
         });
         this.emitStatus("error", `Error: ${error?.message}`);
         reject(error);
@@ -120,13 +148,13 @@ class MCPSession {
           const { resolve, reject } = this.pendingRequests.get(message.id)!;
           this.pendingRequests.delete(message.id);
           if (message.error) {
-            reject(message.error);
+            reject(new Error(typeof message.error === "string" ? message.error : JSON.stringify(message.error)));
           } else {
             resolve(message.result);
           }
         }
       } catch (err) {
-        // Some output might not be JSON, ignore
+        // Non-JSON output from MCP, ignore
       }
     }
   }
@@ -154,12 +182,12 @@ class MCPSession {
       if (this.childProcess?.stdin) {
         this.childProcess.stdin.write(request + "\n");
       }
-      
-      // Timeout after 300s
+
+      // Timeout after 300s per call
       setTimeout(() => {
         if (this.pendingRequests.has(id)) {
           this.pendingRequests.delete(id);
-          reject(new Error(`Timeout calling method ${method}`));
+          reject(new Error(`Timeout waiting for response to method: ${method}`));
         }
       }, 300000);
     });
@@ -183,19 +211,28 @@ class MCPSession {
   private async finalizeResults(projectPath: string) {
     try {
       const testspritePath = path.join(projectPath, "testsprite_tests");
-      
-      let reportMarkdown = null;
+
+      let reportMarkdown: string | null = null;
       try {
         reportMarkdown = await fs.readFile(path.join(testspritePath, "TestSprite_MCP_Test_Report.md"), "utf-8");
-      } catch (e) {
-        console.log("No markdown report found");
+      } catch {
+        try {
+          // Try alternative report path
+          const files = await fs.readdir(testspritePath).catch(() => [] as string[]);
+          const mdFile = files.find(f => f.endsWith(".md"));
+          if (mdFile) {
+            reportMarkdown = await fs.readFile(path.join(testspritePath, mdFile), "utf-8");
+          }
+        } catch {
+          console.log("No markdown report found");
+        }
       }
 
-      let testResultsData = null;
+      let testResultsData: any = null;
       try {
         const jsonStr = await fs.readFile(path.join(testspritePath, "test_results.json"), "utf-8");
         testResultsData = JSON.parse(jsonStr);
-      } catch (e) {
+      } catch {
         console.log("No json report found");
       }
 
@@ -218,12 +255,12 @@ class MCPSession {
 }
 
 export async function startMCPRunner(
-  sessionId: string, 
-  data: { appUrl: string, repoUrl?: string | null, projectName: string, additionalInstructions?: string | null },
+  sessionId: string,
+  data: { appUrl: string; repoUrl?: string | null; projectName: string; additionalInstructions?: string | null },
   io: SocketIOServer
 ) {
   let projectPath = `/tmp/vibe-gate/${sessionId}`;
-  
+
   try {
     if (data.repoUrl) {
       projectPath = await cloneRepo(data.repoUrl, sessionId);
@@ -233,16 +270,14 @@ export async function startMCPRunner(
 
     const apiKey = process.env.TESTSPRITE_API_KEY || "";
     if (!apiKey) {
-      console.warn("TESTSPRITE_API_KEY is not set. MCP calls may fail.");
+      console.warn("TESTSPRITE_API_KEY is not set. MCP calls will fail with auth errors.");
     }
 
     const session = new MCPSession(sessionId, apiKey, io);
     await session.run(projectPath, data.projectName, data.appUrl, data.additionalInstructions);
-    
   } catch (error) {
     console.error("Runner failed:", error);
   } finally {
-    // cleanup
     await cleanupRepo(sessionId);
   }
 }

@@ -1,6 +1,6 @@
 import { useParams, useLocation } from "wouter";
 import { motion } from "framer-motion";
-import { ArrowLeft, ExternalLink, Github, TerminalSquare, AlertCircle } from "lucide-react";
+import { ArrowLeft, ExternalLink, Github, TerminalSquare, AlertCircle, FileText } from "lucide-react";
 import { useGateReport } from "@/hooks/use-gate";
 import { QualityScoreBadge } from "@/components/QualityScoreBadge";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
