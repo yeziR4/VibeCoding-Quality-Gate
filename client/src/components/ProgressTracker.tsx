@@ -46,7 +46,7 @@ export function ProgressTracker({ sessionId }: ProgressTrackerProps) {
         }
       ]);
 
-      if (data.stage === "complete") {
+      if (data.stage === "complete" || data.stage === "error") {
         setTimeout(() => {
           setLocation(`/report/${sessionId}`);
         }, 1500);

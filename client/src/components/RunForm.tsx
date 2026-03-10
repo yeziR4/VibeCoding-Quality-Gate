@@ -77,6 +77,7 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
           <div className="relative">
             <input 
               {...form.register("projectName")}
+              data-testid="input-project-name"
               className="glass-input w-full rounded-xl py-3 px-4 pl-10"
               placeholder="e.g. Acme Dashboard"
             />
@@ -95,6 +96,7 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
           <div className="relative">
             <input 
               {...form.register("appUrl")}
+              data-testid="input-app-url"
               className="glass-input w-full rounded-xl py-3 px-4 pl-10"
               placeholder="https://your-app.com"
             />
@@ -113,6 +115,7 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
           <div className="relative">
             <input 
               {...form.register("repoUrl")}
+              data-testid="input-repo-url"
               className="glass-input w-full rounded-xl py-3 px-4 pl-10"
               placeholder="https://github.com/username/repo"
             />
@@ -131,6 +134,7 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
           <div className="relative">
             <textarea 
               {...form.register("additionalInstructions")}
+              data-testid="input-additional-instructions"
               className="glass-input w-full rounded-xl py-3 px-4 pl-10 min-h-[100px] resize-none"
               placeholder="e.g. Focus on testing the authentication flow and checkout process..."
             />
@@ -142,6 +146,7 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
       <button
         type="submit"
         disabled={runGate.isPending}
+        data-testid="button-submit"
         className="w-full bg-primary hover:bg-primary/90 text-primary-foreground py-3.5 px-6 rounded-xl font-semibold flex items-center justify-center gap-2 transition-all duration-300 shadow-[0_0_20px_rgba(124,58,237,0.3)] hover:shadow-[0_0_30px_rgba(124,58,237,0.5)] active:scale-[0.98] disabled:opacity-50 disabled:pointer-events-none"
       >
         {runGate.isPending ? (

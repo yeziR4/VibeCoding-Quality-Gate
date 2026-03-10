@@ -58,7 +58,7 @@ export default function Report() {
             >
               <ArrowLeft className="w-4 h-4" /> Start New Test
             </button>
-            <h1 className="text-3xl font-display font-bold flex items-center gap-3">
+            <h1 data-testid="text-project-name" className="text-3xl font-display font-bold flex items-center gap-3">
               <TerminalSquare className="w-8 h-8 text-primary" />
               {report.projectName}
             </h1>
@@ -109,15 +109,15 @@ export default function Report() {
                 <h3 className="font-semibold text-white/90 border-b border-white/10 pb-3">Test Execution Stats</h3>
                 <div className="grid grid-cols-2 gap-4">
                   <div className="bg-white/5 rounded-xl p-4 text-center">
-                    <p className="text-2xl font-display font-bold text-emerald-400">{report.passed || 0}</p>
+                    <p data-testid="text-passed-count" className="text-2xl font-display font-bold text-emerald-400">{report.passed || 0}</p>
                     <p className="text-xs text-muted-foreground uppercase tracking-wider mt-1">Passed</p>
                   </div>
                   <div className="bg-white/5 rounded-xl p-4 text-center">
-                    <p className="text-2xl font-display font-bold text-destructive">{report.failed || 0}</p>
+                    <p data-testid="text-failed-count" className="text-2xl font-display font-bold text-destructive">{report.failed || 0}</p>
                     <p className="text-xs text-muted-foreground uppercase tracking-wider mt-1">Failed</p>
                   </div>
                   <div className="col-span-2 bg-white/5 rounded-xl p-4 text-center border border-white/5">
-                    <p className="text-2xl font-display font-bold text-white">{report.total || 0}</p>
+                    <p data-testid="text-total-count" className="text-2xl font-display font-bold text-white">{report.total || 0}</p>
                     <p className="text-xs text-muted-foreground uppercase tracking-wider mt-1">Total Tests Executed</p>
                   </div>
                 </div>

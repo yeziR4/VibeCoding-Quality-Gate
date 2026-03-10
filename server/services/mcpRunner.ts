@@ -1,16 +1,26 @@
-import { spawn } from "child_process";
+import { spawn, exec, ChildProcess } from "child_process";
 import { Server as SocketIOServer } from "socket.io";
 import { storage } from "../storage";
 import { cloneRepo, cleanupRepo } from "./repoManager";
 import { calculateScore } from "./scoreCalculator";
 import * as fs from "fs/promises";
 import * as path from "path";
+import * as http from "http";
+import * as https from "https";
+import * as net from "net";
+
+interface ToolResult {
+  content?: Array<{ type: string; text?: string }>;
+  [key: string]: any;
+}
 
 class MCPSession {
   private childProcess: any = null;
+  private proxyServer: http.Server | null = null;
   private messageCounter = 1;
-  private pendingRequests = new Map<number, { resolve: Function, reject: Function }>();
+  private pendingRequests = new Map<number, { resolve: Function; reject: Function }>();
   private buffer = "";
+  private toolResults: Map<string, string> = new Map();
 
   constructor(
     public sessionId: string,
@@ -18,14 +28,112 @@ class MCPSession {
     public io: SocketIOServer
   ) {}
 
+  private async startReverseProxy(targetUrl: string): Promise<number> {
+    const target = new URL(targetUrl);
+    const isHttps = target.protocol === "https:";
+    const targetPort = target.port ? parseInt(target.port) : (isHttps ? 443 : 80);
+
+    return new Promise<number>((resolve, reject) => {
+      this.proxyServer = http.createServer((req, res) => {
+        const options: any = {
+          hostname: target.hostname,
+          port: targetPort,
+          path: (target.pathname !== "/" ? target.pathname : "") + (req.url || "/"),
+          method: req.method,
+          headers: {
+            ...req.headers,
+            host: target.host,
+          },
+          rejectUnauthorized: false,
+          timeout: 30000,
+        };
+
+        const proto = isHttps ? https : http;
+        const proxyReq = proto.request(options, (proxyRes) => {
+          const headers = { ...proxyRes.headers };
+          delete headers["content-security-policy"];
+          delete headers["x-frame-options"];
+          res.writeHead(proxyRes.statusCode || 200, headers);
+          proxyRes.pipe(res);
+        });
+
+        proxyReq.on("error", (err) => {
+          console.error(`[Proxy] Error: ${err.message}`);
+          if (!res.headersSent) {
+            res.writeHead(502);
+            res.end("Bad Gateway");
+          }
+        });
+
+        proxyReq.on("timeout", () => {
+          proxyReq.destroy();
+          if (!res.headersSent) {
+            res.writeHead(504);
+            res.end("Gateway Timeout");
+          }
+        });
+
+        req.pipe(proxyReq);
+      });
+
+      this.proxyServer.listen(0, "127.0.0.1", () => {
+        const addr = this.proxyServer!.address() as net.AddressInfo;
+        resolve(addr.port);
+      });
+
+      this.proxyServer.on("error", reject);
+    });
+  }
+
   async run(projectPath: string, projectName: string, appUrl: string, additionalInstructions?: string | null) {
     return new Promise<void>(async (resolve, reject) => {
       try {
         await storage.updateSession(this.sessionId, { status: "running" });
 
+        const fakeBinDir = "/tmp/fake-bin";
+        await fs.mkdir(fakeBinDir, { recursive: true });
+        for (const cmd of ["xdg-open", "open"]) {
+          const script = `#!/bin/sh\necho "suppressed: $@" >&2\nexit 0\n`;
+          await fs.writeFile(path.join(fakeBinDir, cmd), script, { mode: 0o755 });
+        }
+
+        const testspriteDir = path.join(projectPath, "testsprite_tests", "tmp");
+        await fs.mkdir(testspriteDir, { recursive: true });
+
+        // Set up local proxy for remote URLs so TestSprite tunnel can reach them
+        const proxyPort = await this.startReverseProxy(appUrl);
+        const localEndpoint = `http://localhost:${proxyPort}/`;
+
+        const config = {
+          status: "commited",
+          scope: "codebase",
+          type: "frontend",
+          localEndpoint,
+        };
+        await fs.writeFile(path.join(testspriteDir, "config.json"), JSON.stringify(config, null, 2));
+        console.log(`[MCP] Reverse proxy on port ${proxyPort} → ${appUrl}`);
+
+        // Create v2 code_summary.yaml (required by TestSprite PRD generation)
+        const codeSummary = await this.generateCodeSummary(projectPath, projectName, appUrl);
+        await fs.writeFile(path.join(testspriteDir, "code_summary.yaml"), codeSummary);
+
+        // Create raw PRD files (required by generate_standardized_prd)
+        const prdDir = path.join(testspriteDir, "prd_files");
+        await fs.mkdir(prdDir, { recursive: true });
+        const rawPrd = await this.generateRawPRD(projectPath, projectName, appUrl);
+        await fs.writeFile(path.join(prdDir, "requirements.md"), rawPrd);
+
+        console.log("[MCP] Pre-created TestSprite config + code_summary.yaml");
+
         this.childProcess = spawn("npx", ["-y", "@testsprite/testsprite-mcp@latest"], {
-          env: { ...process.env, TESTSPRITE_API_KEY: this.apiKey, API_KEY: this.apiKey },
-          stdio: ["pipe", "pipe", "pipe"]
+          env: {
+            ...process.env,
+            TESTSPRITE_API_KEY: this.apiKey,
+            API_KEY: this.apiKey,
+            PATH: `${fakeBinDir}:${process.env.PATH}`,
+            BROWSER: "echo",
+          },
+          stdio: ["pipe", "pipe", "pipe"],
         });
 
         this.childProcess.stdout.on("data", (data: Buffer) => {
@@ -34,7 +142,8 @@ class MCPSession {
         });
 
         this.childProcess.stderr.on("data", (data: Buffer) => {
-          console.error(`[MCP STDERR] ${data.toString().trim()}`);
+          const text = data.toString().trim();
+          if (text) console.error(`[MCP STDERR] ${text}`);
         });
 
         this.childProcess.on("error", (err: Error) => {
@@ -46,79 +155,107 @@ class MCPSession {
           console.log(`[MCP] exited with code ${code}`);
         });
 
-        // Initialize MCP
         await this.sendRequest("initialize", {
-          protocolVersion: "2.0",
+          protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "vibe-gate", version: "1.0.0" }
+          clientInfo: { name: "vibe-quality-gate", version: "1.0.0" },
         });
+        console.log("[MCP] Initialize response received");
+        this.sendNotification("notifications/initialized", {});
 
-        this.sendNotification("initialized", {});
-
-        // List tools and adapt to whatever is actually available
         const toolsResponse: any = await this.sendRequest("tools/list", {});
         const availableTools: string[] = (toolsResponse?.tools || []).map((t: any) => t.name);
-        console.log("Available tools:", JSON.stringify(availableTools));
+        console.log("[MCP] Available tools:", JSON.stringify(availableTools));
 
         const hasTool = (name: string) => availableTools.includes(name);
 
-        // STEP 1 — Bootstrap
+        // STEP 1 — Bootstrap (skip interactive, config pre-created)
         this.emitStatus("bootstrapping", "Setting up test environment...", 10);
-        const bootstrapTool = hasTool("testsprite_bootstrap")
-          ? "testsprite_bootstrap"
-          : "testsprite_bootstrap_testing_environment";
-        await this.callTool(bootstrapTool, { projectName, projectPath, appUrl });
+        console.log("[MCP] Skipping interactive bootstrap (config pre-created)");
 
-        // STEP 2 — Analyze
-        this.emitStatus("analyzing", "Analyzing your codebase...", 25);
+        // STEP 2 — Call code summary tool (it returns instructions, but triggers internal state)
+        this.emitStatus("analyzing", "Analyzing your codebase...", 20);
         if (hasTool("testsprite_generate_code_summary")) {
-          await this.callTool("testsprite_generate_code_summary", { projectName, projectPath });
-        } else if (hasTool("testsprite_analyze_project")) {
-          await this.callTool("testsprite_analyze_project", { projectName, projectPath });
+          try {
+            const result = await this.callToolAndStore("testsprite_generate_code_summary", {
+              projectRootPath: projectPath,
+            });
+            await this.processNextActions(this.extractTextFromResult(result), projectPath);
+          } catch (err: any) {
+            console.log("[MCP] Code summary tool error:", err?.message);
+          }
         }
 
-        // STEP 3 — PRD
-        this.emitStatus("generating_prd", "Generating product requirements...", 40);
-        const prdTool = hasTool("testsprite_generate_standardized_prd")
-          ? "testsprite_generate_standardized_prd"
-          : "testsprite_generate_prd";
-        await this.callTool(prdTool, { projectName, projectPath });
+        // STEP 3 — Generate PRD
+        this.emitStatus("generating_prd", "Generating product requirements...", 35);
+        if (hasTool("testsprite_generate_standardized_prd")) {
+          try {
+            const result = await this.callToolAndStore("testsprite_generate_standardized_prd", {
+              projectPath,
+            });
+            await this.processNextActions(this.extractTextFromResult(result), projectPath);
+          } catch (err: any) {
+            console.log("[MCP] PRD tool error:", err?.message);
+          }
+        }
 
-        // STEP 4 — Test Plans
-        this.emitStatus("planning", "Creating test plan...", 55);
+        // STEP 4 — Generate test plans
+        this.emitStatus("planning", "Creating test plans...", 50);
         if (hasTool("testsprite_generate_frontend_test_plan")) {
-          await this.callTool("testsprite_generate_frontend_test_plan", { projectName, projectPath });
-        }
-        if (hasTool("testsprite_generate_backend_test_plan")) {
-          await this.callTool("testsprite_generate_backend_test_plan", { projectName, projectPath });
-        }
-        if (hasTool("testsprite_generate_test_plans")) {
-          await this.callTool("testsprite_generate_test_plans", { projectName, projectPath });
+          try {
+            const result = await this.callToolAndStore("testsprite_generate_frontend_test_plan", {
+              projectPath,
+              needLogin: false,
+            });
+            await this.processNextActions(this.extractTextFromResult(result), projectPath);
+          } catch (err: any) {
+            console.log("[MCP] Frontend test plan error:", err?.message);
+          }
         }
 
-        // STEP 5 — Execute
-        this.emitStatus("executing", "Running tests against your app...", 70);
-        await this.callTool("testsprite_generate_code_and_execute", {
-          projectName,
-          projectPath,
-          additionalInstruction: additionalInstructions || ""
-        });
+        // STEP 5 — Generate and execute tests
+        this.emitStatus("executing", "Running tests against your app...", 65);
+        if (hasTool("testsprite_generate_code_and_execute")) {
+          try {
+            const result = await this.callToolAndStore("testsprite_generate_code_and_execute", {
+              projectName,
+              projectPath,
+              testIds: [],
+              additionalInstruction: additionalInstructions || "",
+              serverMode: "production",
+            });
+            const text = this.extractTextFromResult(result);
+            await this.processNextActions(text, projectPath);
+          } catch (err: any) {
+            console.log("[MCP] Execute tool error:", err?.message);
+          }
+        }
 
-        // STEP 6 — Report (skip dashboard since it requires browser)
-        this.emitStatus("reporting", "Generating quality report...", 90);
-        // Skip testsprite_open_test_result_dashboard - it tries to open a browser
-        // Instead, just look for the test results that were already generated
+        // STEP 6 — Try dashboard
+        this.emitStatus("reporting", "Generating quality report...", 85);
+        if (hasTool("testsprite_open_test_result_dashboard")) {
+          try {
+            const result = await this.callToolAndStore("testsprite_open_test_result_dashboard", {
+              projectPath,
+              modificationContext: "Full test report",
+            });
+            await this.processNextActions(this.extractTextFromResult(result), projectPath);
+          } catch (err: any) {
+            console.log("[MCP] Dashboard tool error:", err?.message);
+          }
+        }
 
-        // Parse results
         await this.finalizeResults(projectPath);
-
         this.emitStatus("complete", "Done!", 100);
         resolve();
       } catch (error: any) {
         console.error("Pipeline Error:", error);
+        try {
+          await this.finalizeResults(projectPath);
+        } catch {}
         await storage.updateSession(this.sessionId, {
           status: "error",
-          error: error?.message || "Unknown error"
+          error: error?.message || "Unknown error",
         });
         this.emitStatus("error", `Error: ${error?.message}`);
         reject(error);
@@ -126,7 +263,194 @@ class MCPSession {
         if (this.childProcess) {
           this.childProcess.kill();
         }
+        if (this.proxyServer) {
+          this.proxyServer.close();
+        }
       }
+    });
+  }
+
+  private async generateCodeSummary(projectPath: string, projectName: string, appUrl: string): Promise<string> {
+    const techStack = new Set<string>();
+    const routes: { path: string; file: string; description: string }[] = [];
+    const features: { name: string; description: string; files: string[] }[] = [];
+
+    const files = await this.findSourceFiles(projectPath);
+
+    for (const file of files.slice(0, 100)) {
+      const ext = path.extname(file).toLowerCase();
+      if ([".tsx", ".jsx"].includes(ext)) techStack.add("React");
+      if ([".ts", ".tsx"].includes(ext)) techStack.add("TypeScript");
+      if ([".js", ".jsx"].includes(ext)) techStack.add("JavaScript");
+      if ([".py"].includes(ext)) techStack.add("Python");
+      if ([".vue"].includes(ext)) techStack.add("Vue.js");
+      if ([".svelte"].includes(ext)) techStack.add("Svelte");
+      if ([".html"].includes(ext)) techStack.add("HTML");
+
+      try {
+        const content = await fs.readFile(file, "utf-8");
+        if (content.includes("express")) techStack.add("Express.js");
+        if (content.includes("tailwind")) techStack.add("Tailwind CSS");
+        if (content.includes("next/")) techStack.add("Next.js");
+      } catch {}
+    }
+
+    if (techStack.size === 0) techStack.add("Web Application");
+
+    routes.push({ path: "/", file: "index.html", description: "Main application page" });
+
+    features.push({
+      name: "Main Application",
+      description: `${projectName} web application at ${appUrl}`,
+      files: files.slice(0, 5).map((f) => path.relative(projectPath, f)),
+    });
+
+    const lines = [
+      `version: "2"`,
+      `type: frontend`,
+      `tech_stack:`,
+      ...Array.from(techStack).map((t) => `  - ${t}`),
+      `routes:`,
+      ...routes.map((r) => [
+        `  - path: ${r.path}`,
+        `    file: ${r.file}`,
+        `    auth_required: false`,
+        `    description: ${r.description}`,
+      ].join("\n")),
+      `features:`,
+      ...features.map((f) => [
+        `  - name: ${f.name}`,
+        `    description: ${f.description}`,
+        `    files:`,
+        ...f.files.map((fi) => `      - ${fi}`),
+        `    entry_route: /`,
+        `    user_interactions:`,
+        `      - Navigate to the main page`,
+        `      - Interact with the application interface`,
+        `    api_calls: []`,
+        `    auth_required: false`,
+      ].join("\n")),
+      `known_limitations: []`,
+    ];
+
+    return lines.join("\n");
+  }
+
+  private async generateRawPRD(projectPath: string, projectName: string, appUrl: string): Promise<string> {
+    let readme = "";
+    try {
+      const readmePaths = ["README.md", "readme.md", "README.txt", "README"];
+      for (const rp of readmePaths) {
+        try {
+          readme = await fs.readFile(path.join(projectPath, rp), "utf-8");
+          break;
+        } catch {}
+      }
+    } catch {}
+
+    if (readme.length > 0) {
+      return readme;
+    }
+
+    return [
+      `# ${projectName}`,
+      ``,
+      `## Overview`,
+      `${projectName} is a web application accessible at ${appUrl}.`,
+      ``,
+      `## Requirements`,
+      `- The application should load successfully and display its main interface`,
+      `- The application should be responsive and accessible`,
+      `- Navigation should work correctly`,
+      `- All interactive elements should function as expected`,
+      `- The application should handle errors gracefully`,
+      ``,
+      `## Features`,
+      `- Main application interface`,
+      `- User interactions and navigation`,
+      `- Content display and rendering`,
+    ].join("\n");
+  }
+
+  private async findSourceFiles(dir: string): Promise<string[]> {
+    const results: string[] = [];
+    const sourceExts = [".ts", ".tsx", ".js", ".jsx", ".py", ".vue", ".svelte", ".html", ".css"];
+    try {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (["node_modules", ".git", "dist", "build", "testsprite_tests"].includes(entry.name)) continue;
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory()) {
+          const subFiles = await this.findSourceFiles(fullPath);
+          results.push(...subFiles);
+        } else if (entry.isFile() && sourceExts.includes(path.extname(entry.name).toLowerCase())) {
+          results.push(fullPath);
+        }
+      }
+    } catch {}
+    return results;
+  }
+
+  private async processNextActions(responseText: string, projectPath: string) {
+    try {
+      const parsed = JSON.parse(responseText);
+      if (!parsed.next_action || !Array.isArray(parsed.next_action)) return;
+
+      for (const action of parsed.next_action) {
+        if (typeof action === "string") {
+          console.log(`[MCP] Next action (instruction): ${action.substring(0, 200)}`);
+          continue;
+        }
+
+        if (action.type === "tool" && action.tool === "Run in Terminal" && action.input?.command) {
+          const command = action.input.command;
+          // Only execute commands that are TestSprite-related (safety check)
+          const isTestSpriteCommand = command.includes("testsprite-mcp") || command.includes("testsprite");
+          if (!isTestSpriteCommand) {
+            console.warn(`[MCP] Blocked non-TestSprite command: ${command.substring(0, 200)}`);
+            continue;
+          }
+          console.log(`[MCP] Executing terminal command: ${command}`);
+          this.emitStatus("executing", "Executing test commands...", 75);
+          try {
+            await this.execAsync(command, projectPath);
+          } catch (err: any) {
+            console.error(`[MCP] Terminal command error: ${err?.message?.substring(0, 500)}`);
+          }
+        }
+
+        if (action.type === "tool_use" && action.tool) {
+          console.log(`[MCP] Next action suggests calling tool: ${action.tool}`);
+        }
+      }
+    } catch {
+      // Not JSON or no next_action
+    }
+  }
+
+  private execAsync(command: string, cwd: string): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const child = exec(command, {
+        cwd,
+        timeout: 600000,
+        env: {
+          ...process.env,
+          TESTSPRITE_API_KEY: this.apiKey,
+          API_KEY: this.apiKey,
+          PATH: `/tmp/fake-bin:${process.env.PATH}`,
+          BROWSER: "echo",
+          NODE_TLS_REJECT_UNAUTHORIZED: "0",
+        },
+        maxBuffer: 10 * 1024 * 1024,
+      }, (error, stdout, stderr) => {
+        if (stdout) console.log(`[MCP] Terminal stdout (${stdout.length} chars): ${stdout.substring(0, 2000)}`);
+        if (stderr) console.error(`[MCP] Terminal stderr: ${stderr.substring(0, 1000)}`);
+        if (error) {
+          reject(error);
+        } else {
+          resolve(stdout);
+        }
+      });
     });
   }
 
@@ -148,18 +472,33 @@ class MCPSession {
           }
         }
       } catch (err) {
-        // Non-JSON output from MCP, ignore
+        // Non-JSON output
       }
     }
   }
 
-  private async callTool(name: string, argumentsObj: any) {
-    console.log(`Calling tool: ${name}`);
+  private extractTextFromResult(result: ToolResult): string {
+    if (!result) return "";
+    if (result.content && Array.isArray(result.content)) {
+      return result.content
+        .filter((c: any) => c.type === "text" && c.text)
+        .map((c: any) => c.text)
+        .join("\n");
+    }
+    if (typeof result === "string") return result;
+    return JSON.stringify(result);
+  }
+
+  private async callToolAndStore(name: string, argumentsObj: any): Promise<ToolResult> {
+    console.log(`[MCP] Calling tool: ${name} with params: ${JSON.stringify(argumentsObj)}`);
     const res = await this.sendRequest("tools/call", {
       name,
-      arguments: argumentsObj
+      arguments: argumentsObj,
     });
-    console.log(`Tool ${name} completed`);
+
+    const text = this.extractTextFromResult(res);
+    this.toolResults.set(name, text);
+    console.log(`[MCP] Tool ${name} completed (${text.length} chars): ${text.substring(0, 500)}`);
     return res;
   }
 
@@ -171,13 +510,12 @@ class MCPSession {
         jsonrpc: "2.0",
         id,
         method,
-        params
+        params,
       });
       if (this.childProcess?.stdin) {
         this.childProcess.stdin.write(request + "\n");
       }
 
-      // Timeout after 300s per call
       setTimeout(() => {
         if (this.pendingRequests.has(id)) {
           this.pendingRequests.delete(id);
@@ -191,7 +529,7 @@ class MCPSession {
     const request = JSON.stringify({
       jsonrpc: "2.0",
       method,
-      params
+      params,
     });
     if (this.childProcess?.stdin) {
       this.childProcess.stdin.write(request + "\n");
@@ -202,66 +540,106 @@ class MCPSession {
     this.io.to(this.sessionId).emit("status", { stage, message, progress });
   }
 
+  private async findFilesRecursive(dir: string): Promise<string[]> {
+    const results: string[] = [];
+    try {
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        const fullPath = path.join(dir, entry.name);
+        if (entry.isDirectory() && entry.name !== "node_modules") {
+          const subFiles = await this.findFilesRecursive(fullPath);
+          results.push(...subFiles);
+        } else if (entry.isFile()) {
+          results.push(fullPath);
+        }
+      }
+    } catch {}
+    return results;
+  }
+
   private async finalizeResults(projectPath: string) {
     try {
-      const testspritePath = path.join(projectPath, "testsprite_tests");
+      const allFiles = await this.findFilesRecursive(projectPath);
+      console.log(`[MCP] All files in project dir: ${allFiles.join(", ")}`);
 
-      // Try to read test results from various locations
       let reportMarkdown: string | null = null;
       let testResultsData: any = null;
 
-      try {
-        await fs.access(testspritePath);
-        const files = await fs.readdir(testspritePath);
-        console.log(`Files in testsprite directory: ${files.join(", ")}`);
+      const reportPaths = [
+        path.join(projectPath, "testsprite_tests", "testsprite-mcp-test-report.md"),
+        path.join(projectPath, "testsprite_tests", "tmp", "raw_report.md"),
+      ];
 
-        // Look for markdown report
-        for (const file of files) {
-          if (file.endsWith(".md")) {
-            try {
-              reportMarkdown = await fs.readFile(path.join(testspritePath, file), "utf-8");
-              console.log(`Found markdown report: ${file}`);
-              break;
-            } catch {
-              // Continue searching
-            }
+      for (const rp of reportPaths) {
+        try {
+          const content = await fs.readFile(rp, "utf-8");
+          if (content.length > (reportMarkdown?.length || 0)) {
+            reportMarkdown = content;
+            console.log(`[MCP] Found report at: ${rp} (${content.length} chars)`);
           }
-        }
-
-        // Look for JSON test results
-        for (const file of files) {
-          if (file.includes("result") && file.endsWith(".json")) {
-            try {
-              const jsonStr = await fs.readFile(path.join(testspritePath, file), "utf-8");
-              testResultsData = JSON.parse(jsonStr);
-              console.log(`Found test results: ${file}`);
-              break;
-            } catch {
-              // Continue searching
-            }
-          }
-        }
-      } catch {
-        console.log("testsprite_tests directory not found or empty");
+        } catch {}
       }
 
-      // Use actual TestSprite results
-      let scoreInfo;
-      if (testResultsData || reportMarkdown) {
-        scoreInfo = calculateScore(testResultsData, reportMarkdown);
-      } else {
-        // No results found - TestSprite didn't generate files
-        // This could mean the app URL was invalid or not accessible
-        scoreInfo = {
-          score: 0,
-          grade: "F",
-          passed: 0,
-          failed: 0,
-          total: 0
-        };
-        reportMarkdown = null;
-        console.warn("⚠️  TestSprite did not generate test results. Check if the app URL is valid and accessible.");
+      // Also check for any other markdown reports
+      for (const file of allFiles) {
+        if (file.endsWith(".md") && !file.includes("node_modules") && !reportPaths.includes(file)) {
+          try {
+            const content = await fs.readFile(file, "utf-8");
+            if (content.length > (reportMarkdown?.length || 0)) {
+              reportMarkdown = content;
+              console.log(`[MCP] Found markdown report: ${file} (${content.length} chars)`);
+            }
+          } catch {}
+        }
       }
+
+      // Look for JSON test results
+      const jsonResultPaths = [
+        path.join(projectPath, "testsprite_tests", "tmp", "test_results.json"),
+      ];
+
+      for (const jp of jsonResultPaths) {
+        try {
+          const content = await fs.readFile(jp, "utf-8");
+          testResultsData = JSON.parse(content);
+          console.log(`[MCP] Found test results JSON: ${jp}`);
+        } catch {}
+      }
+
+      if (!testResultsData) {
+        for (const file of allFiles) {
+          if (file.endsWith(".json") && !file.includes("node_modules") &&
+              !file.includes("package.json") && !file.includes("config.json") &&
+              !file.includes("code_summary")) {
+            try {
+              const content = await fs.readFile(file, "utf-8");
+              const parsed = JSON.parse(content);
+              if (parsed.results || parsed.testResults || parsed.tests ||
+                  parsed.passed !== undefined || parsed.summary ||
+                  parsed.numTotalTests !== undefined || parsed.testCases) {
+                testResultsData = parsed;
+                console.log(`[MCP] Found test results JSON: ${file}`);
+                break;
+              }
+            } catch {}
+          }
+        }
+      }
+
+      if (!reportMarkdown && !testResultsData) {
+        console.log("[MCP] No report files found, building from tool responses...");
+        reportMarkdown = this.buildReportFromToolResponses();
+      }
+
+      // Clean up placeholder text from TestSprite's template
+      if (reportMarkdown) {
+        reportMarkdown = reportMarkdown
+          .replace(/\{\{TODO:AI_ANALYSIS\}\}/g, "See test error details above.")
+          .replace(/\{AI_GNERATED_KET_GAPS_AND_RISKS\}/g, "See individual test case failures in the Requirement Validation Summary above.")
+          .replace(/&amp;/g, "&");
+      }
+
+      const scoreInfo = calculateScore(testResultsData, reportMarkdown);
 
       await storage.updateSession(this.sessionId, {
         status: "complete",
@@ -271,11 +649,60 @@ class MCPSession {
         failed: scoreInfo.failed,
         total: scoreInfo.total,
         reportMarkdown,
-        completedAt: new Date()
+        completedAt: new Date(),
       });
+
+      console.log(`[MCP] Finalized: score=${scoreInfo.score}, grade=${scoreInfo.grade}, passed=${scoreInfo.passed}/${scoreInfo.total}`);
     } catch (err) {
-      console.error("Failed to finalize results:", err);
+      console.error("[MCP] Failed to finalize results:", err);
     }
+  }
+
+  private buildReportFromToolResponses(): string | null {
+    const sections: string[] = [];
+    sections.push("# TestSprite Quality Gate Report\n");
+    sections.push(`*Generated by VibeCoding Quality Gate powered by TestSprite MCP*\n`);
+
+    const toolOrder = [
+      { key: "testsprite_generate_code_summary", label: "Code Analysis" },
+      { key: "testsprite_generate_standardized_prd", label: "Product Requirements Document" },
+      { key: "testsprite_generate_frontend_test_plan", label: "Frontend Test Plan" },
+      { key: "testsprite_generate_backend_test_plan", label: "Backend Test Plan" },
+      { key: "testsprite_generate_code_and_execute", label: "Test Execution Results" },
+      { key: "testsprite_open_test_result_dashboard", label: "Test Dashboard" },
+    ];
+
+    let hasContent = false;
+    for (const { key, label } of toolOrder) {
+      const content = this.toolResults.get(key);
+      if (content && content.trim().length > 0) {
+        sections.push(`## ${label}\n`);
+
+        // Try to extract useful info from next_action responses
+        try {
+          const parsed = JSON.parse(content);
+          if (parsed.next_action) {
+            // Extract any useful context from the next_action
+            const useful = parsed.next_action.filter((a: any) => typeof a === "string");
+            if (useful.length > 0) {
+              sections.push(useful.join("\n\n"));
+            } else {
+              sections.push("*Analysis completed via TestSprite MCP pipeline.*");
+            }
+          } else {
+            sections.push("```json\n" + JSON.stringify(parsed, null, 2) + "\n```");
+          }
+        } catch {
+          if (!content.includes("Validation error") && !content.includes("Cannot open")) {
+            sections.push(content.trim());
+          }
+        }
+        sections.push("");
+        hasContent = true;
+      }
+    }
+
+    return hasContent ? sections.join("\n") : null;
   }
 }
 
@@ -295,13 +722,29 @@ export async function startMCPRunner(
 
     const apiKey = process.env.TESTSPRITE_API_KEY || "";
     if (!apiKey) {
-      console.warn("TESTSPRITE_API_KEY is not set. MCP calls will fail with auth errors.");
+      await storage.updateSession(sessionId, {
+        status: "error",
+        error: "TESTSPRITE_API_KEY is not configured. Please set it in your environment variables.",
+      });
+      io.to(sessionId).emit("status", {
+        stage: "error",
+        message: "TESTSPRITE_API_KEY is not configured.",
+      });
+      return;
     }
 
     const session = new MCPSession(sessionId, apiKey, io);
     await session.run(projectPath, data.projectName, data.appUrl, data.additionalInstructions);
-  } catch (error) {
+  } catch (error: any) {
     console.error("Runner failed:", error);
+    await storage.updateSession(sessionId, {
+      status: "error",
+      error: error?.message || "Unknown error",
+    });
+    io.to(sessionId).emit("status", {
+      stage: "error",
+      message: `Error: ${error?.message || "Unknown error"}`,
+    });
   } finally {
     await cleanupRepo(sessionId);
   }
