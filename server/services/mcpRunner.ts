@@ -100,6 +100,9 @@ class MCPSession {
         const testspriteDir = path.join(projectPath, "testsprite_tests", "tmp");
         await fs.mkdir(testspriteDir, { recursive: true });
 
+        // Remove any stale execution.lock from previous runs
+        try { await fs.unlink(path.join(testspriteDir, "execution.lock")); } catch {}
+
         // Set up local proxy for remote URLs so TestSprite tunnel can reach them
         const proxyPort = await this.startReverseProxy(appUrl);
         const localEndpoint = `http://localhost:${proxyPort}/`;
@@ -404,7 +407,6 @@ class MCPSession {
 
         if (action.type === "tool" && action.tool === "Run in Terminal" && action.input?.command) {
           const command = action.input.command;
-          // Only execute commands that are TestSprite-related (safety check)
           const isTestSpriteCommand = command.includes("testsprite-mcp") || command.includes("testsprite");
           if (!isTestSpriteCommand) {
             console.warn(`[MCP] Blocked non-TestSprite command: ${command.substring(0, 200)}`);
@@ -412,10 +414,28 @@ class MCPSession {
           }
           console.log(`[MCP] Executing terminal command: ${command}`);
           this.emitStatus("executing", "Executing test commands...", 75);
+
+          // Remove stale execution.lock file before running tests
+          const lockFile = path.join(projectPath, "testsprite_tests", "tmp", "execution.lock");
+          try {
+            await fs.unlink(lockFile);
+            console.log(`[MCP] Removed stale execution.lock`);
+          } catch {}
+
           try {
             await this.execAsync(command, projectPath);
           } catch (err: any) {
             console.error(`[MCP] Terminal command error: ${err?.message?.substring(0, 500)}`);
+            // If lock file error, retry once after removing lock
+            if (err?.message?.includes("execution.lock")) {
+              try {
+                await fs.unlink(lockFile);
+                console.log(`[MCP] Removed execution.lock, retrying...`);
+                await this.execAsync(command, projectPath);
+              } catch (retryErr: any) {
+                console.error(`[MCP] Retry also failed: ${retryErr?.message?.substring(0, 500)}`);
+              }
+            }
           }
         }
 
@@ -580,14 +600,17 @@ class MCPSession {
         } catch {}
       }
 
-      // Also check for any other markdown reports
+      // Also check for any other markdown reports ONLY inside testsprite_tests/
+      const testspriteDir = path.join(projectPath, "testsprite_tests");
       for (const file of allFiles) {
-        if (file.endsWith(".md") && !file.includes("node_modules") && !reportPaths.includes(file)) {
+        if (file.endsWith(".md") && file.startsWith(testspriteDir) && 
+            !file.includes("node_modules") && !file.includes("requirements.md") &&
+            !reportPaths.includes(file)) {
           try {
             const content = await fs.readFile(file, "utf-8");
             if (content.length > (reportMarkdown?.length || 0)) {
               reportMarkdown = content;
-              console.log(`[MCP] Found markdown report: ${file} (${content.length} chars)`);
+              console.log(`[MCP] Found testsprite markdown report: ${file} (${content.length} chars)`);
             }
           } catch {}
         }
@@ -608,7 +631,8 @@ class MCPSession {
 
       if (!testResultsData) {
         for (const file of allFiles) {
-          if (file.endsWith(".json") && !file.includes("node_modules") &&
+          if (file.endsWith(".json") && file.startsWith(testspriteDir) &&
+              !file.includes("node_modules") &&
               !file.includes("package.json") && !file.includes("config.json") &&
               !file.includes("code_summary")) {
             try {
