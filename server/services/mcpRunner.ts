@@ -33,47 +33,84 @@ class MCPSession {
     const isHttps = target.protocol === "https:";
     const targetPort = target.port ? parseInt(target.port) : (isHttps ? 443 : 80);
 
+    // Shared HTTPS agent with keep-alive for connection reuse
+    const agent = new https.Agent({
+      rejectUnauthorized: false,
+      keepAlive: true,
+      maxSockets: 10,
+    });
+
+    const doProxyRequest = (req: http.IncomingMessage, res: http.ServerResponse, attempt: number) => {
+      // Strip hop-by-hop headers that cause issues with proxying
+      const filteredHeaders: Record<string, string | string[] | undefined> = {};
+      for (const [k, v] of Object.entries(req.headers)) {
+        const lower = k.toLowerCase();
+        if (!["connection", "transfer-encoding", "te", "trailers", "upgrade",
+               "proxy-authorization", "proxy-connection", "keep-alive"].includes(lower)) {
+          filteredHeaders[k] = v;
+        }
+      }
+      filteredHeaders["host"] = target.host;
+      filteredHeaders["accept-encoding"] = "identity"; // Disable compression so proxy doesn't need to decode
+
+      const options: any = {
+        hostname: target.hostname,
+        port: targetPort,
+        path: (target.pathname !== "/" ? target.pathname : "") + (req.url || "/"),
+        method: req.method,
+        headers: filteredHeaders,
+        rejectUnauthorized: false,
+        timeout: 30000,
+        agent: isHttps ? agent : undefined,
+      };
+
+      const proto = isHttps ? https : http;
+      const proxyReq = proto.request(options, (proxyRes) => {
+        const headers: Record<string, string | string[]> = {};
+        for (const [k, v] of Object.entries(proxyRes.headers)) {
+          const lower = k.toLowerCase();
+          if (!["content-security-policy", "x-frame-options"].includes(lower) && v !== undefined) {
+            headers[k] = v as string | string[];
+          }
+        }
+        if (!res.headersSent) {
+          res.writeHead(proxyRes.statusCode || 200, headers);
+          proxyRes.pipe(res, { end: true });
+        }
+      });
+
+      proxyReq.on("error", (err: any) => {
+        const isReset = err.code === "ECONNRESET" || err.message?.includes("socket hang up");
+        if (isReset && attempt < 2) {
+          // Retry once on connection reset (common with HTTP/2 servers)
+          setTimeout(() => doProxyRequest(req, res, attempt + 1), 200);
+          return;
+        }
+        console.error(`[Proxy] Error (attempt ${attempt}): ${err.message}`);
+        if (!res.headersSent) {
+          res.writeHead(502);
+          res.end("Bad Gateway");
+        }
+      });
+
+      proxyReq.on("timeout", () => {
+        proxyReq.destroy();
+        if (!res.headersSent) {
+          res.writeHead(504);
+          res.end("Gateway Timeout");
+        }
+      });
+
+      if (req.method !== "GET" && req.method !== "HEAD") {
+        req.pipe(proxyReq, { end: true });
+      } else {
+        proxyReq.end();
+      }
+    };
+
     return new Promise<number>((resolve, reject) => {
       this.proxyServer = http.createServer((req, res) => {
-        const options: any = {
-          hostname: target.hostname,
-          port: targetPort,
-          path: (target.pathname !== "/" ? target.pathname : "") + (req.url || "/"),
-          method: req.method,
-          headers: {
-            ...req.headers,
-            host: target.host,
-          },
-          rejectUnauthorized: false,
-          timeout: 30000,
-        };
-
-        const proto = isHttps ? https : http;
-        const proxyReq = proto.request(options, (proxyRes) => {
-          const headers = { ...proxyRes.headers };
-          delete headers["content-security-policy"];
-          delete headers["x-frame-options"];
-          res.writeHead(proxyRes.statusCode || 200, headers);
-          proxyRes.pipe(res);
-        });
-
-        proxyReq.on("error", (err) => {
-          console.error(`[Proxy] Error: ${err.message}`);
-          if (!res.headersSent) {
-            res.writeHead(502);
-            res.end("Bad Gateway");
-          }
-        });
-
-        proxyReq.on("timeout", () => {
-          proxyReq.destroy();
-          if (!res.headersSent) {
-            res.writeHead(504);
-            res.end("Gateway Timeout");
-          }
-        });
-
-        req.pipe(proxyReq);
+        doProxyRequest(req, res, 0);
       });
 
       this.proxyServer.listen(0, "127.0.0.1", () => {

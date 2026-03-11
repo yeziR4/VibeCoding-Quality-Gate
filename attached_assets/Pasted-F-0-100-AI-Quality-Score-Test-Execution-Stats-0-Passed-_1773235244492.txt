@@ -1,0 +1,175 @@
+F
+0/100
+AI Quality Score
+Test Execution Stats
+0
+
+Passed
+
+30
+
+Failed
+
+30
+
+Total Tests Executed
+
+TestSprite AI Testing Report(MCP)
+1️⃣ Document Metadata
+Project Name: data dashboard
+Date: 2026-03-11
+Prepared by: TestSprite AI Team
+2️⃣ Requirement Validation Summary
+Test TC001 Dataset preview shows inferred column types and basic row/column counts
+Test Code: TC001_Dataset_preview_shows_inferred_column_types_and_basic_rowcolumn_counts.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Application returned a 'Bad Gateway' page (visible text 'Bad Gateway'), preventing access to the Datasets list or any interactive controls.
+No interactive elements were found on the page (page reports 0 interactive elements), so dataset list items cannot be clicked.
+The reload attempt was performed but the application remained unreachable after the reload action.
+Dataset preview could not be opened and verification of 'Dataset preview', 'Rows', 'Columns', and 'Type' cannot be performed due to the error page.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/f31a6f4b-c50a-44f2-baec-b2b6bfdbd3cf
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC003 Run Schema Inference shows column-level stats and allows accepting schema
+Test Code: TC003_Run_Schema_Inference_shows_column_level_stats_and_allows_accepting_schema.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+ASSERTION: Bad Gateway page displayed at http://localhost:41943/ (application not reachable).
+ASSERTION: No interactive elements found on the page; cannot open dataset preview or run schema inference.
+ASSERTION: Reload button not available to recover the application UI.
+ASSERTION: Schema inference, column stats, and accept-schema steps could not be executed because the app is inaccessible.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/04fa2359-57f0-423f-a555-6a8642150665
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC005 Missing headers warning allows providing headers and re-parsing
+Test Code: TC005_Missing_headers_warning_allows_providing_headers_and_re_parsing.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Application returned 'Bad Gateway' and shows no interactive elements, preventing any UI interactions.
+Datasets list is not accessible so dataset preview cannot be opened.
+'Missing headers' workflow cannot be tested because the application is not loading the UI.
+Reload button did not recover the application; the page still displays a gateway error.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/2666819d-7dda-428a-871c-6ec39e2e2786
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC007 Corrupted or empty file error supports Retry action
+Test Code: TC007_Corrupted_or_empty_file_error_supports_Retry_action.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Application returned a 'Bad Gateway' error page after reload; the Datasets list is not reachable.
+No interactive elements were present on the page, preventing navigation to the dataset preview.
+Clicking the Reload button did not recover the application; the error persisted.
+The corrupted/empty file validation could not be checked because the dataset preview page was inaccessible.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/efe05e02-c162-4ffd-b6b5-c01299ba44b0
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC009 Run cleaning analysis and fill missing values with median for 'age' column
+Test Code: TC009_Run_cleaning_analysis_and_fill_missing_values_with_median_for_age_column.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Application returned 'Bad Gateway' page when loading http://localhost:41943/, preventing access to the app UI.
+No interactive elements (e.g., 'Cleaning' tab, 'Start Analysis' button) are present on the page.
+Reloading the page once did not resolve the error; the 'Bad Gateway' message persisted.
+The cleaning workflow could not be executed because the application UI is unavailable.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/c4a5d9a2-185f-40cf-80d2-8d7ede4fcda2
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC010 Remove duplicate rows after analysis and verify duplicates count becomes zero
+Test Code: TC010_Remove_duplicate_rows_after_analysis_and_verify_duplicates_count_becomes_zero.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Application returned an HTTP error page containing the text 'Bad Gateway', so the application UI did not load.
+'Cleaning' tab not found on the page, preventing access to the cleaning workflow.
+'Start Analysis' button not found on the page, so analysis cannot be started.
+No 'Duplicate rows list' or 'Remove duplicates' controls are present, so duplicates cannot be listed or removed.
+Page contains zero interactive elements, preventing further automated interaction or verification.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/d12f9fc3-9874-4438-97ce-e7249eaab127
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC011 Detect outliers using IQR for 'income' column and remove outliers
+Test Code: TC011_Detect_outliers_using_IQR_for_income_column_and_remove_outliers.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Application returned a 'Bad Gateway' page instead of the expected cleaning UI, preventing access to features.
+No interactive elements (buttons or links) are present on the page, so the cleaning/outlier workflow cannot be executed.
+A Reload attempt was performed but did not recover the application UI (Reload clicked once; page still shows error).
+Navigation to 'http://localhost:41943/' did not load the expected SPA content, blocking all subsequent test steps.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/13beca20-679f-4c99-b5aa-9a8a91ec0069
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC013 Cleaning tab shows 'No data selected' and allows navigation to Upload flow
+Test Code: TC013_Cleaning_tab_shows_No_data_selected_and_allows_navigation_to_Upload_flow.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Application failed to load: "Something went wrong" error page is displayed.
+Navigation elements (including the "Cleaning" tab) are not present on the page, preventing access to the feature.
+Cannot verify "No data selected" or "Go to Upload" because the required UI elements are missing.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/30447828-5cb8-4e5b-8247-7b151bacb016
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC015 Auto Fix All surfaces type mismatch error and shows remediation details
+Test Code: TC015_Auto_Fix_All_surfaces_type_mismatch_error_and_shows_remediation_details.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Application page failed to load: error message 'Something went wrong' with 'Please reload the page.' is displayed, preventing access to the UI.
+Cleaning tab not available on the current page due to the application error state.
+Auto Fix All action could not be initiated because the UI is not accessible from the error page.
+'View details' and remediation information are not reachable because the page remains in an error state.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/1902a8ae-942b-4018-ad69-8cc46629c313
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC016 Auto EDA shows summary statistics table for numeric columns
+Test Code: TC016_Auto_EDA_shows_summary_statistics_table_for_numeric_columns.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Application returned 'Bad Gateway' error page instead of the dataset/EDA UI.
+No interactive elements are present on the page, preventing navigation to Visualization/EDA or Auto EDA controls.
+Summary statistics table cannot be verified because the EDA UI is not accessible.
+Server-side or network error prevented the SPA from loading and rendering the necessary UI elements.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/a92afa22-4011-4471-85ff-1f5752120387
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC018 Auto EDA displays distribution histograms for numeric columns
+Test Code: TC018_Auto_EDA_displays_distribution_histograms_for_numeric_columns.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Bad Gateway page is displayed on the site (server returned an error page).
+No interactive application UI elements (Visualization/EDA/Auto EDA) are present on the page.
+Auto EDA cannot be accessed because the server returned a Bad Gateway error.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/b076c625-3ebc-42b4-896d-25d58e80f71d
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC019 Auto EDA displays correlation heatmap for numeric columns
+Test Code: TC019_Auto_EDA_displays_correlation_heatmap_for_numeric_columns.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Bad Gateway page displayed instead of the application UI.
+No interactive elements present on the page; cannot access dataset or navigation tabs.
+Reload action executed but the application still shows an error page and did not render.
+Visualization/EDA and Auto EDA features are not present or accessible on the current page.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/7ffc0c13-1edf-459b-b8f1-267dd161e5f6
+Status: ❌ Failed
+Analysis / Findings: See test error details above..
+Test TC023 Render a Line chart using date (X) and sales (Y)
+Test Code: TC023_Render_a_Line_chart_using_date_X_and_sales_Y.py
+Test Error: TEST FAILURE
+ASSERTIONS:
+
+Application returned 'Bad Gateway' instead of the expected application UI.
+No interactive elements were present on the page; UI controls (e.g., 'Visualization' tab) were not found.
+Reload action was attempted but the server error persisted and the application did not recover.
+Visualization feature could not be accessed because the app UI failed to load.
+Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/e21c012e-41b4-4d64-9756-da38028e4d7a/520ba589-e924-4bc0-8c23-a2cf3192fd61
