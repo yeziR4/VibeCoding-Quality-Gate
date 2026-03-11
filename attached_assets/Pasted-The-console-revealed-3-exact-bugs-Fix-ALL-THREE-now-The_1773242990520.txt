@@ -1,0 +1,343 @@
+The console revealed 3 exact bugs. Fix ALL THREE now.
+
+The core problem: tests are targeting http://localhost:5173 but the 
+real app is at https://deepvizify.com/. TestSprite creates a reverse 
+proxy (e.g. port 45819 → deepvizify.com) but we pre-create config.json 
+with the wrong URL. Fix all three issues:
+
+═══════════════════════════════════════════════
+🔴 FIX 1 — CAPTURE REVERSE PROXY PORT + USE IT IN CONFIG.JSON
+═══════════════════════════════════════════════
+
+In server/services/mcpRunner.js, the MCP process logs a line like:
+  "Reverse proxy on port 45819 → https://deepvizify.com/"
+
+We MUST capture this port number and use it in config.json so 
+tests hit http://localhost:45819 (the proxy), NOT localhost:5173.
+
+Here is the COMPLETE fix for the reverse proxy port capture:
+
+Step A — Add a variable to track the proxy port BEFORE spawning MCP:
+  let reverseProxyPort = null
+
+Step B — In the stdout buffer handler, BEFORE parsing JSON,
+scan each raw line for the proxy port pattern:
+
+  mcpProcess.stdout.on('data', (chunk) => {
+    buffer += chunk.toString()
+    const lines = buffer.split('\n')
+    buffer = lines.pop()
+    
+    for (const line of lines) {
+      // CAPTURE REVERSE PROXY PORT from line like:
+      // "Reverse proxy on port 45819 → https://..."
+      // This arrives as raw stdout BEFORE JSON messages
+      const proxyMatch = line.match(/Reverse proxy on port (\d+)/i)
+      if (proxyMatch) {
+        reverseProxyPort = parseInt(proxyMatch[1])
+        console.log('[MCP] Captured reverse proxy port:', reverseProxyPort)
+        
+        // NOW create config.json with the CORRECT port
+        createTestSpriteConfig(projectPath, projectName, reverseProxyPort, appUrl)
+      }
+      
+      // ... rest of JSON parsing
+    }
+  })
+
+Step C — Update createTestSpriteConfig() function to accept the port:
+
+  function createTestSpriteConfig(projectPath, projectName, proxyPort, appUrl) {
+    const fs = require('fs-extra')
+    const path = require('path')
+    
+    const tmpDir = path.join(projectPath, 'testsprite_tests', 'tmp')
+    fs.ensureDirSync(tmpDir)
+    
+    // Use proxy port if available, otherwise use the real appUrl directly
+    const testTargetUrl = proxyPort 
+      ? `http://localhost:${proxyPort}` 
+      : appUrl
+    
+    console.log('[MCP] Creating config with testTargetUrl:', testTargetUrl)
+    
+    // config.json — what TestSprite uses to know where the app runs
+    const config = {
+      projectName: projectName,
+      appUrl: testTargetUrl,        // ← CRITICAL: use proxy port
+      serverUrl: testTargetUrl,     // ← same
+      frontendUrl: testTargetUrl,   // ← same  
+      originalAppUrl: appUrl,       // keep the real URL for reference
+      serverMode: "production",
+      testMode: "frontend"
+    }
+    fs.writeJsonSync(path.join(tmpDir, 'config.json'), config, { spaces: 2 })
+    console.log('[MCP] config.json written:', JSON.stringify(config))
+    
+    // code_summary.yaml — must also reference correct URL
+    const codeSummary = `version: "2"
+type: frontend
+tech_stack:
+  - language: TypeScript
+  - framework: React
+  - ui_library: Tailwind CSS
+routes:
+  - path: /
+    description: Main application entry
+  - path: /login
+    description: Login page
+  - path: /dashboard
+    description: Main dashboard
+server:
+  frontend:
+    host: localhost
+    port: ${proxyPort || 443}
+    url: ${testTargetUrl}
+    protocol: ${proxyPort ? 'http' : 'https'}
+`
+    fs.writeFileSync(
+      path.join(tmpDir, 'code_summary.yaml'), 
+      codeSummary
+    )
+    console.log('[MCP] code_summary.yaml written with URL:', testTargetUrl)
+  }
+
+Step D — Remove any existing call to createTestSpriteConfig() that 
+happens BEFORE the proxy port is known. The config must be created 
+AFTER the proxy port line appears in stdout.
+
+Step E — Add a fallback: if the reverse proxy port line never appears 
+within 10 seconds of MCP starting, use the appUrl directly:
+  
+  setTimeout(() => {
+    if (!reverseProxyPort && !configCreated) {
+      console.log('[MCP] No proxy port detected, using appUrl directly:', appUrl)
+      createTestSpriteConfig(projectPath, projectName, null, appUrl)
+    }
+  }, 10000)
+
+═══════════════════════════════════════════════
+🔴 FIX 2 — FIX THE SCORE CALCULATOR FOR TESTSPRITE'S REAL JSON STRUCTURE
+═══════════════════════════════════════════════
+
+The console showed the EXACT test_results.json structure:
+  Array of 15 objects, each with: projectId, testId, userId, 
+  title, description, code, AND a status field.
+
+The status field must be present but we need to log it explicitly.
+Add this to scoreCalculator.js BEFORE the filter logic:
+
+  // Log the ACTUAL status values from the first few items
+  if (testCases.length > 0) {
+    console.log('[SCORE] Status field check on first 3 items:')
+    testCases.slice(0, 3).forEach((t, i) => {
+      console.log(`[SCORE] Item ${i}: status="${t.status}" result="${t.result}" 
+        passed=${t.passed} executionStatus="${t.executionStatus}"
+        errorMessage="${t.errorMessage || t.error || 'none'}"`)
+    })
+  }
+
+Also update the failed/passed filter to handle MORE status variations:
+  
+  const PASS_VALUES = ['passed', 'pass', 'success', 'ok', 'true', 'completed']
+  const FAIL_VALUES = ['failed', 'fail', 'error', 'timeout', 'false', 
+                       'crash', 'skipped', 'pending']
+  
+  passed = testCases.filter(t => {
+    const statusStr = String(t.status || t.result || t.executionStatus || 
+                             t.testStatus || '').toLowerCase()
+    return PASS_VALUES.includes(statusStr) || t.passed === true
+  }).length
+  
+  failed = testCases.filter(t => {
+    const statusStr = String(t.status || t.result || t.executionStatus || 
+                             t.testStatus || '').toLowerCase()
+    return FAIL_VALUES.some(v => statusStr.includes(v)) || t.passed === false
+  }).length
+
+Also extract error messages from each test case:
+  const enrichedTestCases = testCases.map(t => ({
+    id: t.testId || t.id || t.title?.split('-')[0],
+    name: t.title || t.name || t.testName || 'Unknown Test',
+    status: t.status || t.result || t.executionStatus || 'unknown',
+    category: t.category || t.type || extractCategory(t.title || ''),
+    error: t.errorMessage || t.error || t.failureReason || t.message || null,
+    description: t.description || null
+  }))
+
+  function extractCategory(title) {
+    if (title.includes('clean') || title.includes('fill')) return 'Data Cleaning'
+    if (title.includes('chart') || title.includes('visual')) return 'Visualization'
+    if (title.includes('EDA') || title.includes('histogram')) return 'Analytics'
+    if (title.includes('login') || title.includes('auth')) return 'Authentication'
+    if (title.includes('profile')) return 'User Profile'
+    if (title.includes('project')) return 'Project Management'
+    if (title.includes('PDF') || title.includes('report')) return 'Reports'
+    return 'General'
+  }
+
+═══════════════════════════════════════════════
+🔴 FIX 3 — FIX THE FRONTEND TO SHOW ACTUAL TEST RESULTS
+═══════════════════════════════════════════════
+
+The UI says "Detailed analysis report is not available" even though 
+we have 15 test cases with full data. Fix the Report page.
+
+In client/src/pages/Report.jsx, the "Detailed analysis" section should 
+render the testCases array from the API response. Fix it like this:
+
+  // The API returns: { score, grade, passed, failed, total, testCases: [...] }
+  // testCases has: id, name, status, category, error, description
+  
+  // Render a proper results table — replace the "not available" message with:
+  
+  {session.testCases && session.testCases.length > 0 ? (
+    <div className="space-y-2">
+      {/* Summary by category */}
+      <div className="grid grid-cols-2 md:grid-cols-4 gap-3 mb-4">
+        {getCategories(session.testCases).map(cat => (
+          <div key={cat.name} className="bg-gray-800 rounded-lg p-3 text-center">
+            <div className="text-sm text-gray-400">{cat.name}</div>
+            <div className="text-lg font-bold">
+              <span className="text-green-400">{cat.passed}</span>
+              <span className="text-gray-500">/</span>
+              <span className="text-gray-300">{cat.total}</span>
+            </div>
+          </div>
+        ))}
+      </div>
+      
+      {/* Test cases table */}
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-left text-gray-400 border-b border-gray-700">
+              <th className="py-2 pr-4">Test</th>
+              <th className="py-2 pr-4">Category</th>
+              <th className="py-2 pr-4">Status</th>
+              <th className="py-2">Details</th>
+            </tr>
+          </thead>
+          <tbody>
+            {session.testCases.map((tc, i) => (
+              <tr key={i} className="border-b border-gray-800 hover:bg-gray-800/50">
+                <td className="py-3 pr-4">
+                  <div className="font-medium text-gray-200 truncate max-w-xs" 
+                       title={tc.name}>
+                    {tc.name}
+                  </div>
+                  {tc.description && (
+                    <div className="text-xs text-gray-500 mt-0.5 truncate max-w-xs">
+                      {tc.description}
+                    </div>
+                  )}
+                </td>
+                <td className="py-3 pr-4">
+                  <span className="px-2 py-0.5 rounded-full text-xs bg-gray-700 text-gray-300">
+                    {tc.category}
+                  </span>
+                </td>
+                <td className="py-3 pr-4">
+                  {tc.status === 'passed' || tc.status === 'pass' ? (
+                    <span className="flex items-center gap-1 text-green-400 font-medium">
+                      ✅ Passed
+                    </span>
+                  ) : (
+                    <span className="flex items-center gap-1 text-red-400 font-medium">
+                      ❌ Failed
+                    </span>
+                  )}
+                </td>
+                <td className="py-3 text-xs text-gray-400 max-w-xs truncate" 
+                    title={tc.error}>
+                  {tc.error || (tc.status === 'passed' ? 'All assertions passed' : 'Test did not complete')}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  ) : (
+    <p className="text-gray-400">
+      No test case data available. 
+      {session.error && <span className="text-red-400 ml-2">{session.error}</span>}
+    </p>
+  )}
+
+  // Helper function for category grouping:
+  function getCategories(testCases) {
+    const map = {}
+    testCases.forEach(tc => {
+      if (!map[tc.category]) map[tc.category] = { name: tc.category, passed: 0, total: 0 }
+      map[tc.category].total++
+      if (tc.status === 'passed' || tc.status === 'pass') map[tc.category].passed++
+    })
+    return Object.values(map)
+  }
+
+═══════════════════════════════════════════════
+🟡 FIX 4 — PASS testCases TO THE SESSION STORE + API RESPONSE
+═══════════════════════════════════════════════
+
+Make sure the enriched testCases array is saved in sessionStore 
+and returned by GET /api/gate/report/:sessionId.
+
+In sessionStore.js, add testCases: [] to the initial session shape.
+
+In the route that finalizes the session (after scoreCalculator runs),
+save the enriched test cases:
+  
+  const result = calculateScore(testResultsContent, reportMarkdown)
+  sessionStore.update(sessionId, {
+    status: 'complete',
+    score: result.score,
+    grade: result.grade,
+    passed: result.passed,
+    failed: result.failed,
+    total: result.total,
+    testCases: result.testCases,    // ← ADD THIS
+    reportMarkdown: result.reportMarkdown,
+    completedAt: new Date()
+  })
+
+═══════════════════════════════════════════════
+🟡 FIX 5 — SHOW WHY TESTS FAILED (CONNECTIVITY ERROR MESSAGE)
+═══════════════════════════════════════════════
+
+When ALL tests fail due to ECONNREFUSED (proxy/connectivity issue),
+show a helpful error banner at the top of the report:
+
+If score === 0 AND total > 0, show this banner in Report.jsx:
+  
+  <div className="bg-yellow-900/30 border border-yellow-600/50 rounded-lg p-4 mb-6">
+    <div className="flex items-start gap-3">
+      <span className="text-yellow-400 text-xl">⚠️</span>
+      <div>
+        <div className="text-yellow-300 font-semibold">
+          Tests ran but all failed — likely a connectivity issue
+        </div>
+        <div className="text-yellow-200/70 text-sm mt-1">
+          TestSprite generated {total} test cases and attempted execution, 
+          but the app may require authentication or have network restrictions. 
+          Try submitting an app that doesn't require login.
+        </div>
+      </div>
+    </div>
+  </div>
+
+═══════════════════════════════════════════════
+✅ WHAT GOOD LOGS SHOULD LOOK LIKE AFTER THESE FIXES:
+═══════════════════════════════════════════════
+
+[MCP] Captured reverse proxy port: 45819
+[MCP] Creating config with testTargetUrl: http://localhost:45819
+[MCP] config.json written: {"appUrl":"http://localhost:45819",...}
+[SCORE] Item 0: status="passed" result="" passed=true
+[SCORE] Item 1: status="passed" result="" passed=true
+[SCORE] Counted: passed=11, failed=4, total=15
+[SCORE] Final result: score=73, grade=C, passed=11, failed=4
+
+Apply all 5 fixes now. Start with Fix 1 (the proxy port capture)
+as it is the root cause. This fix alone should change most tests 
+from FAILED to PASSED.

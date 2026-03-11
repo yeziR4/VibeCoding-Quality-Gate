@@ -15,6 +15,7 @@ export const testSessions = pgTable("test_sessions", {
   failed: integer("failed").default(0),
   total: integer("total").default(0),
   reportMarkdown: text("report_markdown"),
+  testCasesJson: text("test_cases_json"),
   error: text("error"),
   createdAt: timestamp("created_at").defaultNow(),
   completedAt: timestamp("completed_at"),

@@ -144,17 +144,26 @@ class MCPSession {
         const proxyPort = await this.startReverseProxy(appUrl);
         const localEndpoint = `http://localhost:${proxyPort}/`;
 
+        // Include all URL fields so TestSprite uses proxy URL in generated test code (not vite.config port)
         const config = {
           status: "commited",
           scope: "codebase",
           type: "frontend",
           localEndpoint,
+          appUrl: localEndpoint,
+          serverUrl: localEndpoint,
+          frontendUrl: localEndpoint,
+          originalAppUrl: appUrl,
+          serverMode: "production",
+          testMode: "frontend",
         };
         await fs.writeFile(path.join(testspriteDir, "config.json"), JSON.stringify(config, null, 2));
         console.log(`[MCP] Reverse proxy on port ${proxyPort} → ${appUrl}`);
+        console.log(`[MCP] config.json written with appUrl: ${localEndpoint}`);
 
         // Create v2 code_summary.yaml (required by TestSprite PRD generation)
-        const codeSummary = await this.generateCodeSummary(projectPath, projectName, appUrl);
+        // Pass localEndpoint so the YAML server URL overrides anything in the cloned repo's vite.config
+        const codeSummary = await this.generateCodeSummary(projectPath, projectName, appUrl, localEndpoint, proxyPort);
         await fs.writeFile(path.join(testspriteDir, "code_summary.yaml"), codeSummary);
 
         // Create raw PRD files (required by generate_standardized_prd)
@@ -310,7 +319,7 @@ class MCPSession {
     });
   }
 
-  private async generateCodeSummary(projectPath: string, projectName: string, appUrl: string): Promise<string> {
+  private async generateCodeSummary(projectPath: string, projectName: string, appUrl: string, localEndpoint?: string, proxyPort?: number): Promise<string> {
     const techStack = new Set<string>();
     const routes: { path: string; file: string; description: string }[] = [];
     const features: { name: string; description: string; files: string[] }[] = [];
@@ -345,17 +354,32 @@ class MCPSession {
       files: files.slice(0, 5).map((f) => path.relative(projectPath, f)),
     });
 
+    // Use proxy endpoint if available so TestSprite test generator uses the correct URL
+    const testUrl = localEndpoint || appUrl;
+    const testPort = proxyPort || (localEndpoint ? parseInt(new URL(localEndpoint).port || "80") : 443);
+    const testProtocol = localEndpoint ? "http" : "https";
+    const testHost = "localhost";
+
     const lines = [
       `version: "2"`,
       `type: frontend`,
       `tech_stack:`,
       ...Array.from(techStack).map((t) => `  - ${t}`),
+      `# IMPORTANT: Test target is the local proxy below, NOT any URL found in vite.config.ts`,
+      `server:`,
+      `  frontend:`,
+      `    host: ${testHost}`,
+      `    port: ${testPort}`,
+      `    url: ${testUrl}`,
+      `    protocol: ${testProtocol}`,
+      `    base_url: ${testUrl}`,
       `routes:`,
       ...routes.map((r) => [
         `  - path: ${r.path}`,
         `    file: ${r.file}`,
         `    auth_required: false`,
         `    description: ${r.description}`,
+        `    url: ${testUrl}${r.path}`,
       ].join("\n")),
       `features:`,
       ...features.map((f) => [
@@ -365,7 +389,7 @@ class MCPSession {
         ...f.files.map((fi) => `      - ${fi}`),
         `    entry_route: /`,
         `    user_interactions:`,
-        `      - Navigate to the main page`,
+        `      - Navigate to the main page at ${testUrl}`,
         `      - Interact with the application interface`,
         `    api_calls: []`,
         `    auth_required: false`,
@@ -765,10 +789,11 @@ class MCPSession {
         failed: scoreInfo.failed,
         total: scoreInfo.total,
         reportMarkdown,
+        testCasesJson: scoreInfo.testCases.length > 0 ? JSON.stringify(scoreInfo.testCases) : null,
         completedAt: new Date(),
       });
 
-      console.log(`[MCP] Finalized: score=${scoreInfo.score}, grade=${scoreInfo.grade}, passed=${scoreInfo.passed}/${scoreInfo.total}`);
+      console.log(`[MCP] Finalized: score=${scoreInfo.score}, grade=${scoreInfo.grade}, passed=${scoreInfo.passed}/${scoreInfo.total}, testCases=${scoreInfo.testCases.length}, testsExecuted=${scoreInfo.testsExecuted}`);
     } catch (err) {
       console.error("[MCP] Failed to finalize results:", err);
     }
