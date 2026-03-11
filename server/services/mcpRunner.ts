@@ -450,29 +450,34 @@ class MCPSession {
             continue;
           }
           console.log(`[MCP] Executing terminal command: ${command}`);
-          this.emitStatus("executing", "Executing test commands...", 75);
+          this.emitStatus("executing", "⚡ Running tests on TestSprite cloud... (up to 15 mins, please wait)", 70);
 
           // Remove stale execution.lock file before running tests
           const lockFile = path.join(projectPath, "testsprite_tests", "tmp", "execution.lock");
-          try {
-            await fs.unlink(lockFile);
-            console.log(`[MCP] Removed stale execution.lock`);
-          } catch {}
+          try { await fs.unlink(lockFile); console.log(`[MCP] Removed stale execution.lock`); } catch {}
+
+          // Start heartbeat — keeps user informed during long test runs
+          const heartbeatMessages = [
+            "TestSprite cloud is analyzing your app...",
+            "Running navigation and interaction tests...",
+            "Testing form validation flows...",
+            "Checking authentication and routing...",
+            "Running edge case scenarios...",
+            "Finalizing test results...",
+          ];
+          let heartbeatTick = 0;
+          const heartbeat = setInterval(() => {
+            heartbeatTick++;
+            const msg = heartbeatMessages[Math.min(heartbeatTick - 1, heartbeatMessages.length - 1)];
+            const progress = Math.min(70 + heartbeatTick * 3, 92);
+            this.emitStatus("executing", msg, progress);
+          }, 30000);
 
           try {
-            await this.execAsync(command, projectPath);
-          } catch (err: any) {
-            console.error(`[MCP] Terminal command error: ${err?.message?.substring(0, 500)}`);
-            // If lock file error, retry once after removing lock
-            if (err?.message?.includes("execution.lock")) {
-              try {
-                await fs.unlink(lockFile);
-                console.log(`[MCP] Removed execution.lock, retrying...`);
-                await this.execAsync(command, projectPath);
-              } catch (retryErr: any) {
-                console.error(`[MCP] Retry also failed: ${retryErr?.message?.substring(0, 500)}`);
-              }
-            }
+            // 15-minute timeout — execAsync now always resolves, never rejects
+            await this.execAsync(command, projectPath, 900000);
+          } finally {
+            clearInterval(heartbeat);
           }
         }
 
@@ -485,11 +490,12 @@ class MCPSession {
     }
   }
 
-  private execAsync(command: string, cwd: string): Promise<string> {
-    return new Promise((resolve, reject) => {
+  private execAsync(command: string, cwd: string, timeoutMs = 900000): Promise<string> {
+    return new Promise((resolve) => {
+      // Always resolve (never reject) — non-zero exit is OK, TestSprite still writes results
       const child = exec(command, {
         cwd,
-        timeout: 600000,
+        timeout: timeoutMs,
         env: {
           ...process.env,
           TESTSPRITE_API_KEY: this.apiKey,
@@ -500,13 +506,13 @@ class MCPSession {
         },
         maxBuffer: 10 * 1024 * 1024,
       }, (error, stdout, stderr) => {
-        if (stdout) console.log(`[MCP] Terminal stdout (${stdout.length} chars): ${stdout.substring(0, 2000)}`);
-        if (stderr) console.error(`[MCP] Terminal stderr: ${stderr.substring(0, 1000)}`);
+        if (stdout) console.log(`[MCP] Terminal stdout (${stdout.length} chars): ${stdout.substring(0, 3000)}`);
+        if (stderr) console.log(`[MCP] Terminal stderr: ${stderr.substring(0, 2000)}`);
         if (error) {
-          reject(error);
-        } else {
-          resolve(stdout);
+          console.log(`[MCP] Terminal command exited non-zero (continuing to read results): ${error.message.substring(0, 300)}`);
         }
+        // Always resolve — even failed runs may have written test_results.json
+        resolve(stdout || "");
       });
     });
   }
@@ -614,17 +620,45 @@ class MCPSession {
     return results;
   }
 
+  private async waitForResults(resultsPath: string, maxWaitMs = 120000): Promise<string | null> {
+    const startTime = Date.now();
+    while (Date.now() - startTime < maxWaitMs) {
+      try {
+        const content = (await fs.readFile(resultsPath, "utf-8")).trim();
+        if (content && content !== "{}" && content !== "[]" && content.length > 10) {
+          console.log(`[MCP] Results ready! Length: ${content.length}`);
+          return content;
+        }
+      } catch {}
+      console.log(`[MCP] Waiting for results to populate... (${Math.round((Date.now() - startTime) / 1000)}s elapsed)`);
+      await new Promise(r => setTimeout(r, 5000));
+    }
+    console.log("[MCP] Max wait reached, reading whatever exists");
+    try { return await fs.readFile(resultsPath, "utf-8"); } catch { return null; }
+  }
+
   private async finalizeResults(projectPath: string) {
     try {
+      const testspriteDir = path.join(projectPath, "testsprite_tests");
+
+      // Fix 5: Poll for results up to 2 more minutes after terminal command completes
+      const primaryResultsPath = path.join(testspriteDir, "tmp", "test_results.json");
+      this.emitStatus("executing", "Collecting test results...", 93);
+      await this.waitForResults(primaryResultsPath, 120000);
+
+      // Fix 4: List all files so we can see exactly what TestSprite created
       const allFiles = await this.findFilesRecursive(projectPath);
-      console.log(`[MCP] All files in project dir: ${allFiles.join(", ")}`);
+      const testspriteFiles = allFiles.filter(f => f.startsWith(testspriteDir));
+      console.log(`[MCP] All testsprite_tests files: ${testspriteFiles.map(f => path.relative(projectPath, f)).join(", ")}`);
 
       let reportMarkdown: string | null = null;
       let testResultsData: any = null;
 
+      // Fix 4: Check all known report locations, including HTML
       const reportPaths = [
-        path.join(projectPath, "testsprite_tests", "testsprite-mcp-test-report.md"),
-        path.join(projectPath, "testsprite_tests", "tmp", "raw_report.md"),
+        path.join(testspriteDir, "testsprite-mcp-test-report.md"),
+        path.join(testspriteDir, "TestSprite_MCP_Test_Report.md"),
+        path.join(testspriteDir, "tmp", "raw_report.md"),
       ];
 
       for (const rp of reportPaths) {
@@ -637,12 +671,20 @@ class MCPSession {
         } catch {}
       }
 
-      // Also check for any other markdown reports ONLY inside testsprite_tests/
-      const testspriteDir = path.join(projectPath, "testsprite_tests");
-      for (const file of allFiles) {
-        if (file.endsWith(".md") && file.startsWith(testspriteDir) && 
-            !file.includes("node_modules") && !file.includes("requirements.md") &&
-            !reportPaths.includes(file)) {
+      // Check for HTML report, convert to readable text if no MD found
+      const htmlPath = path.join(testspriteDir, "TestSprite_MCP_Test_Report.html");
+      try {
+        const html = await fs.readFile(htmlPath, "utf-8");
+        console.log(`[MCP] Found HTML report (${html.length} chars)`);
+        if (!reportMarkdown || html.length > reportMarkdown.length) {
+          // Strip HTML tags for a readable version
+          reportMarkdown = html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim();
+        }
+      } catch {}
+
+      // Also scan testsprite_tests/ for any other markdown reports
+      for (const file of testspriteFiles) {
+        if (file.endsWith(".md") && !file.includes("requirements.md") && !reportPaths.includes(file)) {
           try {
             const content = await fs.readFile(file, "utf-8");
             if (content.length > (reportMarkdown?.length || 0)) {
@@ -653,33 +695,46 @@ class MCPSession {
         }
       }
 
-      // Look for JSON test results
+      // Fix 2: Read and fully log test_results.json
       const jsonResultPaths = [
-        path.join(projectPath, "testsprite_tests", "tmp", "test_results.json"),
+        path.join(testspriteDir, "tmp", "test_results.json"),
+        path.join(testspriteDir, "test_results.json"),
+        path.join(testspriteDir, "TestSprite_MCP_Test_Report.json"),
       ];
 
       for (const jp of jsonResultPaths) {
         try {
-          const content = await fs.readFile(jp, "utf-8");
-          testResultsData = JSON.parse(content);
-          console.log(`[MCP] Found test results JSON: ${jp}`);
+          const rawContent = await fs.readFile(jp, "utf-8");
+          console.log(`[MCP] test_results.json LENGTH: ${rawContent.length}`);
+          console.log(`[MCP] test_results.json FULL CONTENT: ${rawContent.substring(0, 5000)}`);
+          const parsed = JSON.parse(rawContent);
+          console.log(`[MCP] Parsed keys: ${Object.keys(parsed || {}).join(", ")}`);
+          console.log(`[MCP] Parsed type: ${Array.isArray(parsed) ? "array" : typeof parsed}`);
+          if (Array.isArray(parsed)) {
+            console.log(`[MCP] Array length: ${parsed.length}`);
+            if (parsed[0]) console.log(`[MCP] First item: ${JSON.stringify(parsed[0]).substring(0, 300)}`);
+          }
+          if (rawContent.length > 10) {
+            testResultsData = parsed;
+            console.log(`[MCP] Using test results from: ${jp}`);
+            break;
+          }
         } catch {}
       }
 
+      // Fallback: scan testsprite_tests/ for any JSON with results
       if (!testResultsData) {
-        for (const file of allFiles) {
-          if (file.endsWith(".json") && file.startsWith(testspriteDir) &&
-              !file.includes("node_modules") &&
-              !file.includes("package.json") && !file.includes("config.json") &&
-              !file.includes("code_summary")) {
+        for (const file of testspriteFiles) {
+          if (file.endsWith(".json") && !file.includes("package.json") &&
+              !file.includes("config.json") && !file.includes("code_summary") &&
+              !file.includes("test_plan")) {
             try {
               const content = await fs.readFile(file, "utf-8");
               const parsed = JSON.parse(content);
-              if (parsed.results || parsed.testResults || parsed.tests ||
-                  parsed.passed !== undefined || parsed.summary ||
-                  parsed.numTotalTests !== undefined || parsed.testCases) {
+              if (parsed.results || parsed.testResults || parsed.tests || parsed.test_cases ||
+                  parsed.passed !== undefined || parsed.summary || Array.isArray(parsed)) {
                 testResultsData = parsed;
-                console.log(`[MCP] Found test results JSON: ${file}`);
+                console.log(`[MCP] Found test results JSON (fallback): ${file}`);
                 break;
               }
             } catch {}

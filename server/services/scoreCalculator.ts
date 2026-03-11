@@ -2,40 +2,80 @@ export function calculateScore(testResultsData: any, reportMarkdown: string | nu
   let passed = 0;
   let failed = 0;
   let total = 0;
-  let score = 0;
+  let testCases: any[] = [];
 
   if (testResultsData) {
-    if (Array.isArray(testResultsData.results)) {
-      for (const res of testResultsData.results) {
-        total++;
-        if (res.status === "passed" || res.status === "pass" || res.passed === true) passed++;
-        else failed++;
+    try {
+      const data = typeof testResultsData === "string"
+        ? JSON.parse(testResultsData)
+        : testResultsData;
+
+      console.log(`[SCORE] Data structure keys: ${Object.keys(data || {}).join(", ")}`);
+
+      // TestSprite format 1: { "results": [...] }
+      if (data.results && Array.isArray(data.results)) {
+        testCases = data.results;
       }
-    } else if (Array.isArray(testResultsData.testResults)) {
-      for (const res of testResultsData.testResults) {
-        total++;
-        if (res.status === "passed" || res.status === "pass" || res.passed === true) passed++;
-        else failed++;
+      // TestSprite format 2: { "test_cases": [...] }
+      else if (data.test_cases && Array.isArray(data.test_cases)) {
+        testCases = data.test_cases;
       }
-    } else if (Array.isArray(testResultsData.tests)) {
-      for (const res of testResultsData.tests) {
-        total++;
-        if (res.status === "passed" || res.status === "pass" || res.result === "pass") passed++;
-        else failed++;
+      // TestSprite format 3: { "testResults": [...] }
+      else if (data.testResults && Array.isArray(data.testResults)) {
+        testCases = data.testResults;
       }
-    } else if (testResultsData.summary) {
-      passed = testResultsData.summary.passed || 0;
-      failed = testResultsData.summary.failed || 0;
-      total = testResultsData.summary.total || passed + failed;
-    } else if (typeof testResultsData.passed === "number") {
-      passed = testResultsData.passed;
-      failed = testResultsData.failed || 0;
-      total = testResultsData.total || passed + failed;
+      // TestSprite format 4: { "tests": [...] }
+      else if (data.tests && Array.isArray(data.tests)) {
+        testCases = data.tests;
+      }
+      // TestSprite format 5: direct array [{ id, status }, ...]
+      else if (Array.isArray(data)) {
+        testCases = data;
+      }
+      // TestSprite format 6: { "summary": { "passed": N, "failed": N } }
+      else if (data.summary) {
+        passed = data.summary.passed || data.summary.pass || 0;
+        failed = data.summary.failed || data.summary.fail || 0;
+        total = passed + failed || data.summary.total || 0;
+      }
+      // TestSprite format 7: { "passed": N, "failed": N }
+      else if (typeof data.passed === "number") {
+        passed = data.passed;
+        failed = data.failed || 0;
+        total = data.total || passed + failed;
+      }
+      // TestSprite format 8: nested { "data": { "results": [...] } }
+      else if (data.data) {
+        const inner = data.data;
+        testCases = inner.results || inner.test_cases || inner.tests || (Array.isArray(inner) ? inner : []);
+      }
+
+      // Count pass/fail from test cases array
+      if (testCases.length > 0) {
+        total = testCases.length;
+        passed = testCases.filter((t: any) => {
+          const s = String(t.status || t.result || t.state || t.outcome || "").toLowerCase();
+          return s === "passed" || s === "pass" || s === "success" || s === "true" || t.passed === true;
+        }).length;
+        failed = testCases.filter((t: any) => {
+          const s = String(t.status || t.result || t.state || t.outcome || "").toLowerCase();
+          return s === "failed" || s === "fail" || s === "error" || s === "false" || t.passed === false;
+        }).length;
+        // If neither passed nor failed was counted, treat all as failed
+        if (passed === 0 && failed === 0) failed = total;
+      }
+
+      console.log(`[SCORE] Counted: passed=${passed}, failed=${failed}, total=${total}`);
+      if (testCases[0]) console.log(`[SCORE] Sample case: ${JSON.stringify(testCases[0]).substring(0, 200)}`);
+
+    } catch (e: any) {
+      console.error(`[SCORE] Parse error: ${e.message}`);
     }
   }
 
+  // Fallback: parse markdown report for test counts
   if (total === 0 && reportMarkdown) {
-    // Parse TestSprite report format - count individual test case statuses
+    // Pattern: "**Status:** ✅ Passed" / "**Status:** ❌ Failed"
     const passedTests = reportMarkdown.match(/\*\*Status:\*\*\s*✅\s*Passed/g);
     const failedTests = reportMarkdown.match(/\*\*Status:\*\*\s*❌\s*Failed/g);
     const partialTests = reportMarkdown.match(/\*\*Status:\*\*\s*⚠️\s*Partial/g);
@@ -44,87 +84,55 @@ export function calculateScore(testResultsData: any, reportMarkdown: string | nu
       passed = (passedTests?.length || 0) + Math.floor((partialTests?.length || 0) * 0.5);
       failed = (failedTests?.length || 0) + Math.ceil((partialTests?.length || 0) * 0.5);
       total = (passedTests?.length || 0) + (failedTests?.length || 0) + (partialTests?.length || 0);
+      console.log(`[SCORE] Parsed from Status: markers: passed=${passed}, failed=${failed}, total=${total}`);
     }
 
-    // Try Coverage & Matching Metrics table
+    // Pattern: "X of Y tests passed" or "X/Y tests passed"
     if (total === 0) {
-      const metricsMatch = reportMarkdown.match(/(\d+)%\s*of\s*tests?\s*passed/i);
-      if (metricsMatch) {
-        score = parseInt(metricsMatch[1], 10);
-      }
-
-      // Parse table rows: | Requirement | Total | Passed | Failed |
-      const tableRows = reportMarkdown.match(/\|\s*[^|]+\|\s*(\d+)\s*\|\s*(\d+)\s*\|\s*(\d+)\s*\|/g);
-      if (tableRows) {
-        for (const row of tableRows) {
-          const nums = row.match(/(\d+)/g);
-          if (nums && nums.length >= 3) {
-            const rowTotal = parseInt(nums[0], 10);
-            const rowPassed = parseInt(nums[1], 10);
-            const rowFailed = parseInt(nums[2], 10);
-            if (rowTotal === rowPassed + rowFailed) {
-              total += rowTotal;
-              passed += rowPassed;
-              failed += rowFailed;
-            }
-          }
-        }
-      }
-    }
-
-    // Fallback: count emoji indicators
-    if (total === 0) {
-      const passCount = (reportMarkdown.match(/✅/g) || []).length;
-      const failCount = (reportMarkdown.match(/❌/g) || []).length;
-      const warnCount = (reportMarkdown.match(/⚠️/g) || []).length;
-
-      if (passCount + failCount + warnCount > 0) {
-        passed = passCount;
-        failed = failCount + warnCount;
-        total = passed + failed;
-      }
-    }
-
-    // Try numeric patterns as last resort
-    if (total === 0) {
-      const summaryMatch = reportMarkdown.match(/(\d+)\s*(?:out of|\/)\s*(\d+)\s*(?:tests?\s*)?(?:passed|pass)/i);
-      if (summaryMatch) {
-        passed = parseInt(summaryMatch[1], 10);
-        total = parseInt(summaryMatch[2], 10);
+      const pct = reportMarkdown.match(/(\d+(?:\.\d+)?)\s*(?:of|\/)\s*(\d+)\s*(?:tests?\s*)?passed/i);
+      if (pct) {
+        passed = parseFloat(pct[1]);
+        total = parseFloat(pct[2]);
         failed = total - passed;
+        console.log(`[SCORE] Parsed from fraction: passed=${passed}, total=${total}`);
       }
     }
 
+    // Pattern: "passed: N" / "failed: N" on their own lines
     if (total === 0) {
-      const passedMatch = reportMarkdown.match(/(?:passed|pass)[:\s]*(\d+)/i);
-      const failedMatch = reportMarkdown.match(/(?:failed|fail)[:\s]*(\d+)/i);
-      if (passedMatch && failedMatch) {
-        passed = parseInt(passedMatch[1], 10);
-        failed = parseInt(failedMatch[1], 10);
+      const pm = reportMarkdown.match(/(?:^|\n)\s*passed[:\s]+(\d+)/im);
+      const fm = reportMarkdown.match(/(?:^|\n)\s*failed[:\s]+(\d+)/im);
+      if (pm && fm) {
+        passed = parseInt(pm[1], 10);
+        failed = parseInt(fm[1], 10);
         total = passed + failed;
+        console.log(`[SCORE] Parsed from passed/failed labels: passed=${passed}, total=${total}`);
+      }
+    }
+
+    // Last resort: count ✅ and ❌ emojis
+    if (total === 0) {
+      const p = (reportMarkdown.match(/✅/g) || []).length;
+      const f = (reportMarkdown.match(/❌/g) || []).length;
+      if (p + f > 0) {
+        passed = p;
+        failed = f;
+        total = p + f;
+        console.log(`[SCORE] Parsed from emojis: passed=${passed}, failed=${failed}`);
       }
     }
   }
 
-  if (total > 0 && score === 0) {
-    score = Math.round((passed / total) * 100);
-  }
+  const score = total > 0 ? Math.round((passed / total) * 100) : 0;
 
   let grade = "F";
   let verdict = "Not Ready ❌";
-  if (score >= 90) {
-    grade = "A";
-    verdict = "Ship It! ✅";
-  } else if (score >= 75) {
-    grade = "B";
-    verdict = "Almost There 🟡";
-  } else if (score >= 50) {
-    grade = "C";
-    verdict = "Needs Work ⚠️";
-  } else if (score >= 25) {
-    grade = "D";
-    verdict = "Significant Issues 🔴";
-  }
+  if (score >= 90) { grade = "A"; verdict = "Ship It! ✅"; }
+  else if (score >= 75) { grade = "B"; verdict = "Almost There 🟡"; }
+  else if (score >= 50) { grade = "C"; verdict = "Needs Work ⚠️"; }
+  else if (score >= 25) { grade = "D"; verdict = "Significant Issues 🔴"; }
+
+  console.log(`[SCORE] Final result: score=${score}, grade=${grade}, passed=${passed}, failed=${failed}, total=${total}`);
 
   return { score, grade, passed, failed, total, verdict };
 }

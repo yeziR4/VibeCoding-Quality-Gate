@@ -1,0 +1,281 @@
+The console shows the MCP pipeline runs perfectly until test execution.
+Tests are being GENERATED (30 .py files created) and a cloud tunnel 
+opens successfully, but the terminal command for test execution is 
+being killed by a timeout BEFORE the 15-minute test run completes.
+This causes test_results.json to be empty → score 0/100.
+
+Fix ALL of the following issues in server/services/mcpRunner.js:
+
+═══════════════════════════════════════════════
+🔴 FIX 1 — INCREASE TIMEOUT TO 15 MINUTES FOR TERMINAL EXECUTION
+═══════════════════════════════════════════════
+
+When the MCP pipeline returns a next_action with type "tool" and 
+tool "Run in Terminal", the terminal command must be executed with 
+a 15-MINUTE timeout (900,000ms), NOT the default 30 or 120 seconds.
+
+Find the section in mcpRunner.js that executes the terminal command:
+  const terminalCommand = nextAction.input.command
+
+Execute it like this:
+  const { execSync } = require('child_process')
+  
+  try {
+    const output = execSync(terminalCommand, {
+      timeout: 900000,        // 15 minutes — TestSprite says tests take up to 15 min
+      maxBuffer: 10 * 1024 * 1024,  // 10MB buffer
+      env: { 
+        ...process.env, 
+        API_KEY: process.env.TESTSPRITE_API_KEY,
+        NODE_TLS_REJECT_UNAUTHORIZED: '0'  // already set by TestSprite
+      },
+      shell: true,
+      stdio: 'pipe'
+    })
+    console.log('[MCP] Terminal stdout:', output.toString().substring(0, 1000))
+  } catch(err) {
+    // IMPORTANT: Even on non-zero exit, TestSprite may have written results
+    // Log the error but DO NOT abort — continue to read test_results.json
+    console.log('[MCP] Terminal command finished (exit may be non-zero, that is OK)')
+    console.log('[MCP] Terminal stdout was:', err.stdout?.toString().substring(0, 1000))
+    console.log('[MCP] Terminal stderr was:', err.stderr?.toString().substring(0, 500))
+    // DO NOT throw here — fall through to result reading
+  }
+
+Also emit a socket update BEFORE starting the command:
+  this.emitProgress(85, 'executing', 
+    '⚡ Running tests on TestSprite cloud... (up to 15 mins, please wait)')
+
+═══════════════════════════════════════════════
+🔴 FIX 2 — LOG AND PARSE test_results.json CORRECTLY
+═══════════════════════════════════════════════
+
+After the terminal command finishes (success OR error), find and read
+test_results.json. The path from the logs is:
+  /tmp/vibe-gate/{sessionId}/testsprite_tests/tmp/test_results.json
+
+BEFORE passing it to scoreCalculator, LOG ITS FULL CONTENTS:
+  const fs = require('fs-extra')
+  
+  const testResultsPath = path.join(projectPath, 'testsprite_tests', 'tmp', 'test_results.json')
+  
+  if (fs.existsSync(testResultsPath)) {
+    const rawContent = fs.readFileSync(testResultsPath, 'utf8')
+    console.log('[MCP] test_results.json LENGTH:', rawContent.length)
+    console.log('[MCP] test_results.json FULL CONTENT:', rawContent)  // Log EVERYTHING
+    
+    try {
+      const parsed = JSON.parse(rawContent)
+      console.log('[MCP] Parsed keys:', Object.keys(parsed))
+      console.log('[MCP] Parsed type:', Array.isArray(parsed) ? 'array' : typeof parsed)
+      if (Array.isArray(parsed)) {
+        console.log('[MCP] Array length:', parsed.length)
+        if (parsed[0]) console.log('[MCP] First item:', JSON.stringify(parsed[0]))
+      }
+    } catch(e) {
+      console.log('[MCP] JSON parse failed:', e.message)
+    }
+  } else {
+    console.log('[MCP] test_results.json NOT FOUND at:', testResultsPath)
+    // Also check these alternative paths:
+    const altPaths = [
+      path.join(projectPath, 'testsprite_tests', 'test_results.json'),
+      path.join(projectPath, 'testsprite_tests', 'TestSprite_MCP_Test_Report.json'),
+    ]
+    for (const p of altPaths) {
+      if (fs.existsSync(p)) {
+        console.log('[MCP] Found results at alternative path:', p)
+        console.log('[MCP] Content:', fs.readFileSync(p, 'utf8'))
+      }
+    }
+  }
+
+═══════════════════════════════════════════════
+🔴 FIX 3 — UPDATE scoreCalculator.js FOR TESTSPRITE'S REAL JSON FORMAT
+═══════════════════════════════════════════════
+
+TestSprite's test_results.json likely uses one of these formats.
+Update scoreCalculator.js to handle ALL possible structures:
+
+function calculateScore(testResultsData, reportMarkdown) {
+  let passed = 0, failed = 0, total = 0
+  let testCases = []
+
+  if (testResultsData) {
+    try {
+      const data = typeof testResultsData === 'string'
+        ? JSON.parse(testResultsData)
+        : testResultsData
+
+      console.log('[SCORE] Data structure keys:', Object.keys(data || {}))
+
+      // TestSprite format 1: { "results": [...] }
+      if (data.results && Array.isArray(data.results)) {
+        testCases = data.results
+      }
+      // TestSprite format 2: { "test_cases": [...] }
+      else if (data.test_cases && Array.isArray(data.test_cases)) {
+        testCases = data.test_cases
+      }
+      // TestSprite format 3: { "testResults": [...] }
+      else if (data.testResults && Array.isArray(data.testResults)) {
+        testCases = data.testResults
+      }
+      // TestSprite format 4: direct array [{ id, status }]
+      else if (Array.isArray(data)) {
+        testCases = data
+      }
+      // TestSprite format 5: { "summary": { "passed": N, "failed": N } }
+      else if (data.summary) {
+        passed = data.summary.passed || data.summary.pass || 0
+        failed = data.summary.failed || data.summary.fail || 0
+        total = passed + failed
+      }
+      // TestSprite format 6: nested { "data": { "results": [...] } }
+      else if (data.data) {
+        testCases = data.data.results || data.data.test_cases || data.data || []
+      }
+
+      // Count from testCases array if populated
+      if (testCases.length > 0) {
+        total = testCases.length
+        // Handle multiple possible status field names
+        passed = testCases.filter(t => {
+          const s = (t.status || t.result || t.state || '').toLowerCase()
+          return s === 'passed' || s === 'pass' || s === 'success' || s === 'true' || t.passed === true
+        }).length
+        failed = testCases.filter(t => {
+          const s = (t.status || t.result || t.state || '').toLowerCase()
+          return s === 'failed' || s === 'fail' || s === 'error' || s === 'false' || t.passed === false
+        }).length
+      }
+
+      console.log('[SCORE] Counted:', { passed, failed, total, sampleCase: testCases[0] })
+
+    } catch(e) {
+      console.error('[SCORE] Parse error:', e.message)
+    }
+  }
+
+  // Fallback: parse the HTML or markdown report
+  if (total === 0 && reportMarkdown) {
+    const passMatches = (reportMarkdown.match(/\bpassed\b/gi) || []).length
+    const failMatches = (reportMarkdown.match(/\bfailed\b/gi) || []).length
+    if (passMatches + failMatches > 0) {
+      passed = passMatches
+      failed = failMatches
+      total = passed + failed
+      console.log('[SCORE] Parsed from markdown:', { passed, failed, total })
+    }
+  }
+
+  const score = total > 0 ? Math.round((passed / total) * 100) : 0
+  const grade = score >= 90 ? 'A' : score >= 75 ? 'B' : score >= 50 ? 'C' : score > 0 ? 'D' : 'F'
+  
+  console.log('[SCORE] Final result:', { score, grade, passed, failed, total })
+  
+  return { score, grade, passed, failed, total, testCases }
+}
+
+═══════════════════════════════════════════════
+🔴 FIX 4 — ALSO READ THE HTML REPORT IF IT EXISTS
+═══════════════════════════════════════════════
+
+After reading test_results.json, also check for these report files:
+  const htmlPath = path.join(projectPath, 'testsprite_tests', 
+                             'TestSprite_MCP_Test_Report.html')
+  const mdPath   = path.join(projectPath, 'testsprite_tests', 
+                             'TestSprite_MCP_Test_Report.md')
+  
+  let reportMarkdown = null
+  let reportHtml = null
+  
+  if (fs.existsSync(mdPath)) {
+    reportMarkdown = fs.readFileSync(mdPath, 'utf8')
+    console.log('[MCP] Found markdown report, length:', reportMarkdown.length)
+  }
+  if (fs.existsSync(htmlPath)) {
+    reportHtml = fs.readFileSync(htmlPath, 'utf8')
+    console.log('[MCP] Found HTML report, length:', reportHtml.length)
+  }
+  
+  // List ALL files in testsprite_tests/ so we can see everything created
+  const allFiles = fs.readdirSync(path.join(projectPath, 'testsprite_tests'), 
+                                   { recursive: true })
+  console.log('[MCP] All testsprite_tests files:', allFiles)
+
+═══════════════════════════════════════════════
+🔴 FIX 5 — ADD WAIT/POLLING AFTER TERMINAL COMMAND
+═══════════════════════════════════════════════
+
+After the terminal command finishes, TestSprite may still be writing
+results asynchronously. Add a smart wait:
+
+  // Wait for test_results.json to be populated (poll every 5 seconds)
+  const resultsPath = path.join(projectPath, 'testsprite_tests', 'tmp', 'test_results.json')
+  
+  async function waitForResults(maxWaitMs = 120000) {
+    const startTime = Date.now()
+    while (Date.now() - startTime < maxWaitMs) {
+      if (fs.existsSync(resultsPath)) {
+        const content = fs.readFileSync(resultsPath, 'utf8').trim()
+        if (content && content !== '{}' && content !== '[]' && content.length > 10) {
+          console.log('[MCP] Results ready! Length:', content.length)
+          return content
+        }
+      }
+      console.log('[MCP] Waiting for results to populate...')
+      await new Promise(r => setTimeout(r, 5000))
+    }
+    console.log('[MCP] Max wait reached, reading whatever exists')
+    return fs.existsSync(resultsPath) ? fs.readFileSync(resultsPath, 'utf8') : null
+  }
+  
+  const resultsContent = await waitForResults(120000) // wait up to 2 more minutes
+
+═══════════════════════════════════════════════
+🟡 FIX 6 — SHOW REAL-TIME "STILL RUNNING" UPDATES TO USER
+═══════════════════════════════════════════════
+
+During the 15-minute wait, keep the user updated via socket events.
+Add a progress heartbeat before the terminal command:
+
+  // Start a heartbeat that updates the user every 30 seconds
+  let heartbeatSeconds = 0
+  const heartbeat = setInterval(() => {
+    heartbeatSeconds += 30
+    const messages = [
+      'TestSprite cloud is analyzing your app...',
+      'Running navigation tests...',
+      'Testing form validation flows...',
+      'Checking authentication...',
+      'Running edge case scenarios...',
+      'Finalizing test results...',
+    ]
+    const msgIndex = Math.min(Math.floor(heartbeatSeconds / 60), messages.length - 1)
+    const progressVal = Math.min(70 + Math.floor(heartbeatSeconds / 30), 92)
+    this.emitProgress(progressVal, 'executing', messages[msgIndex])
+  }, 30000)
+  
+  // Clear heartbeat when done
+  try {
+    execSync(terminalCommand, { timeout: 900000, ... })
+  } finally {
+    clearInterval(heartbeat)
+  }
+
+═══════════════════════════════════════════════
+✅ AFTER ALL FIXES — WHAT WE EXPECT TO SEE IN LOGS:
+═══════════════════════════════════════════════
+
+[MCP] Terminal stdout: 🚀 Starting test execution...
+[MCP] Terminal stdout: ✅ Tests completed
+[MCP] test_results.json LENGTH: 3421     ← should be > 100 now
+[MCP] test_results.json FULL CONTENT: {"results": [...]}
+[MCP] Parsed keys: ['results', 'summary']
+[SCORE] Counted: { passed: 22, failed: 5, total: 27 }
+[SCORE] Final result: { score: 81, grade: 'B', ... }
+
+Make all these changes now. The biggest priority is FIX 1 (timeout)
+and FIX 2 (logging the JSON contents). Once we see the actual 
+test_results.json structure in the logs, we can verify FIX 3 is correct.
