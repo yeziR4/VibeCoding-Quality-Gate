@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { CheckCircle2, Circle, Code2, Cpu, FileText, Loader2, PlayCircle, Search, Settings } from "lucide-react";
+import { CheckCircle2, Circle, Code2, Cpu, FileText, Globe, Loader2, PlayCircle, Search, Settings, Sparkles } from "lucide-react";
 import { useLocation } from "wouter";
 import { useSocket, StatusEvent } from "@/hooks/use-socket";
 
@@ -9,14 +9,16 @@ interface ProgressTrackerProps {
 }
 
 const STAGES = [
-  { id: "queued", label: "Queued", icon: Circle },
-  { id: "bootstrapping", label: "Bootstrapping Environment", icon: Settings },
-  { id: "analyzing", label: "Analyzing App", icon: Search },
-  { id: "generating_prd", label: "Generating Test Specs", icon: FileText },
-  { id: "planning", label: "Planning Execution", icon: Code2 },
-  { id: "executing", label: "Running Tests", icon: PlayCircle },
-  { id: "reporting", label: "Generating Report", icon: Cpu },
-  { id: "complete", label: "Complete", icon: CheckCircle2 },
+  { id: "queued",          label: "Queued",                icon: Circle },
+  { id: "analyzing_site", label: "🔍 Analyzing App",       icon: Globe },
+  { id: "site_analyzed",  label: "✅ App Understood",      icon: Sparkles },
+  { id: "bootstrapping",  label: "Setting Up TestSprite",  icon: Settings },
+  { id: "analyzing",      label: "Code Analysis",          icon: Search },
+  { id: "generating_prd", label: "Generating Test Specs",  icon: FileText },
+  { id: "planning",       label: "Planning Execution",     icon: Code2 },
+  { id: "executing",      label: "Running Tests",          icon: PlayCircle },
+  { id: "reporting",      label: "Generating Report",      icon: Cpu },
+  { id: "complete",       label: "Complete",               icon: CheckCircle2 },
 ];
 
 export function ProgressTracker({ sessionId }: ProgressTrackerProps) {

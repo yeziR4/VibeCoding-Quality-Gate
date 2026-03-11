@@ -151,14 +151,14 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
         {/* Additional Instructions */}
         <div className="space-y-1.5">
           <label className="text-sm font-medium text-white/80 flex items-center gap-1.5">
-            Focus Areas <span className="text-muted-foreground font-normal">(Optional)</span>
+            Describe Your App <span className="text-muted-foreground font-normal">(Optional — helps us write smarter tests)</span>
           </label>
           <div className="relative">
             <textarea
               {...form.register("additionalInstructions")}
               data-testid="input-additional-instructions"
               className="glass-input w-full rounded-xl py-3 px-4 pl-10 min-h-[80px] resize-none"
-              placeholder="e.g. Focus on the checkout process and payment flow..."
+              placeholder={"Describe your app's main user flow. Examples:\n• \"Click a template card → fill the chat → click Generate Resume\"\n• \"It's a todo app — add tasks, mark complete, delete them\"\n• \"E-commerce site — browse products, add to cart, checkout\"\n• \"No login needed — just a public tool\""}
             />
             <Target className="w-4 h-4 text-muted-foreground absolute left-3.5 top-3.5" />
           </div>

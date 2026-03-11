@@ -1,0 +1,669 @@
+Add a "Pre-Flight Site Intelligence" system to VibeCoding Quality Gate.
+Before TestSprite runs, we crawl and analyze the target URL, then 
+write accurate context files so TestSprite generates relevant tests.
+
+Here is what we learned from a real test case:
+- https://skillsheett.netlify.app is a resume builder
+- Landing page shows 4 template cards (Coral, Modern, Serif, Modern Writer)
+- Clicking a card navigates to /build/modern (or /build/coral etc.)
+- Build page has: AI chatbot panel (left) + resume preview (right)
+- Input: textarea with placeholder "Tell me about your work, skills..."
+- Button: "Generate Resume"
+- Button: "Download as PDF"
+- NO login required, NO dashboard, NO tabs like "Cleaning" or "Analytics"
+- TestSprite failed because it never understood ANY of this
+
+The fix: analyze the site BEFORE running TestSprite so it knows 
+the real structure, routes, elements, and user flows.
+
+═══════════════════════════════════════════════
+🔴 CREATE server/services/siteAnalyzer.js
+═══════════════════════════════════════════════
+
+This service crawls the target URL and generates an accurate
+code_summary.yaml and requirements.md for TestSprite.
+
+const https = require('https')
+const http = require('http')
+const { URL } = require('url')
+const fs = require('fs-extra')
+const path = require('path')
+
+async function analyzeSite(appUrl, userDescription = '') {
+  console.log('[ANALYZER] Starting site analysis for:', appUrl)
+  
+  const result = {
+    title: '',
+    description: '',
+    appType: 'web application',
+    routes: [],
+    elements: [],
+    userFlows: [],
+    hasLogin: false,
+    hasChat: false,
+    hasForms: false,
+    isPublic: true,
+    rawText: ''
+  }
+  
+  try {
+    // Step 1: Fetch the main page HTML
+    const html = await fetchUrl(appUrl)
+    result.rawText = html
+    
+    // Step 2: Extract basic info
+    result.title = extractTitle(html)
+    result.description = extractMetaDescription(html)
+    
+    // Step 3: Extract all text content (buttons, headings, links, placeholders)
+    const textContent = extractTextContent(html)
+    result.elements = textContent
+    
+    // Step 4: Extract navigation links and routes
+    result.routes = extractRoutes(html, appUrl)
+    
+    // Step 5: Detect app patterns
+    result.hasLogin = detectLogin(html, textContent)
+    result.hasChat = detectChat(html, textContent)
+    result.hasForms = detectForms(html)
+    result.appType = detectAppType(html, textContent, result.title)
+    
+    // Step 6: Build user flows from what we found
+    result.userFlows = buildUserFlows(result)
+    
+    console.log('[ANALYZER] Analysis complete:', {
+      title: result.title,
+      appType: result.appType,
+      hasLogin: result.hasLogin,
+      hasChat: result.hasChat,
+      routes: result.routes.length,
+      elements: result.elements.length
+    })
+    
+  } catch(e) {
+    console.log('[ANALYZER] Crawl failed, using basic analysis:', e.message)
+  }
+  
+  return result
+}
+
+// Fetch URL with redirect following
+function fetchUrl(url, maxRedirects = 3) {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(url)
+    const client = parsed.protocol === 'https:' ? https : http
+    
+    const req = client.get(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (compatible; VibeCodingGate/1.0)',
+        'Accept': 'text/html,application/xhtml+xml'
+      },
+      timeout: 15000
+    }, (res) => {
+      // Follow redirects
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location && maxRedirects > 0) {
+        const redirectUrl = new URL(res.headers.location, url).href
+        resolve(fetchUrl(redirectUrl, maxRedirects - 1))
+        return
+      }
+      
+      let data = ''
+      res.on('data', chunk => data += chunk)
+      res.on('end', () => resolve(data))
+    })
+    
+    req.on('error', reject)
+    req.on('timeout', () => { req.destroy(); reject(new Error('Timeout')) })
+  })
+}
+
+function extractTitle(html) {
+  const m = html.match(/<title[^>]*>([^<]+)<\/title>/i)
+  return m ? m[1].trim() : ''
+}
+
+function extractMetaDescription(html) {
+  const m = html.match(/<meta[^>]*name=["']description["'][^>]*content=["']([^"']+)["']/i)
+    || html.match(/<meta[^>]*content=["']([^"']+)["'][^>]*name=["']description["']/i)
+  return m ? m[1].trim() : ''
+}
+
+function extractTextContent(html) {
+  // Remove scripts, styles, svg
+  let clean = html
+    .replace(/<script[^>]*>[\s\S]*?<\/script>/gi, '')
+    .replace(/<style[^>]*>[\s\S]*?<\/style>/gi, '')
+    .replace(/<svg[^>]*>[\s\S]*?<\/svg>/gi, '')
+  
+  const elements = []
+  
+  // Extract button text
+  const buttons = [...clean.matchAll(/<button[^>]*>([^<]+)<\/button>/gi)]
+  buttons.forEach(m => {
+    const text = m[1].trim()
+    if (text && text.length < 100) elements.push({ type: 'button', text })
+  })
+  
+  // Extract link text
+  const links = [...clean.matchAll(/<a[^>]*href=["']([^"']+)["'][^>]*>([^<]+)<\/a>/gi)]
+  links.forEach(m => {
+    const href = m[1].trim()
+    const text = m[2].trim()
+    if (text && text.length < 100 && !href.startsWith('http') || href.includes(new URL('http://x.com').hostname)) {
+      elements.push({ type: 'link', text, href })
+    }
+  })
+  
+  // Extract input placeholders  
+  const inputs = [...clean.matchAll(/<input[^>]*placeholder=["']([^"']+)["']/gi)]
+  inputs.forEach(m => {
+    elements.push({ type: 'input', placeholder: m[1].trim() })
+  })
+  
+  // Extract textarea placeholders
+  const textareas = [...clean.matchAll(/<textarea[^>]*placeholder=["']([^"']+)["']/gi)]
+  textareas.forEach(m => {
+    elements.push({ type: 'textarea', placeholder: m[1].trim() })
+  })
+  
+  // Extract headings h1-h3
+  const headings = [...clean.matchAll(/<h[1-3][^>]*>([^<]+)<\/h[1-3]>/gi)]
+  headings.forEach(m => {
+    const text = m[1].trim()
+    if (text && text.length < 200) elements.push({ type: 'heading', text })
+  })
+  
+  // Extract paragraph text (first 200 chars)
+  const paras = [...clean.matchAll(/<p[^>]*>([^<]{20,200})<\/p>/gi)]
+  paras.slice(0, 5).forEach(m => {
+    elements.push({ type: 'paragraph', text: m[1].trim() })
+  })
+  
+  return elements
+}
+
+function extractRoutes(html, baseUrl) {
+  const routes = []
+  const seen = new Set()
+  const base = new URL(baseUrl)
+  
+  const links = [...html.matchAll(/href=["']([^"'#?]+)["']/gi)]
+  links.forEach(m => {
+    try {
+      const href = m[1].trim()
+      if (!href || href === '/' || href.startsWith('mailto:')) return
+      
+      let fullPath
+      if (href.startsWith('http')) {
+        const u = new URL(href)
+        if (u.hostname !== base.hostname) return
+        fullPath = u.pathname
+      } else {
+        fullPath = href.startsWith('/') ? href : '/' + href
+      }
+      
+      if (!seen.has(fullPath) && fullPath.length < 50) {
+        seen.add(fullPath)
+        routes.push({ path: fullPath, url: base.origin + fullPath })
+      }
+    } catch(e) {}
+  })
+  
+  return routes.slice(0, 10)
+}
+
+function detectLogin(html, elements) {
+  const loginSignals = [
+    'sign in', 'sign up', 'log in', 'login', 'register',
+    'email', 'password', 'forgot password', 'create account'
+  ]
+  const allText = [
+    html.toLowerCase(),
+    ...elements.map(e => (e.text || e.placeholder || '').toLowerCase())
+  ].join(' ')
+  
+  return loginSignals.filter(s => allText.includes(s)).length >= 2
+}
+
+function detectChat(html, elements) {
+  const chatSignals = ['chat', 'message', 'send', 'type here', 'ask', 'tell me']
+  const allText = elements.map(e => (e.text || e.placeholder || '').toLowerCase()).join(' ')
+  return chatSignals.some(s => allText.includes(s)) || html.toLowerCase().includes('chatbot')
+}
+
+function detectForms(html) {
+  return /<form/i.test(html) || /<input/i.test(html) || /<textarea/i.test(html)
+}
+
+function detectAppType(html, elements, title) {
+  const allText = [title, ...elements.map(e => e.text || e.placeholder || '')].join(' ').toLowerCase()
+  
+  if (/resume|cv|curriculum|skill|portfolio/.test(allText)) return 'resume builder'
+  if (/shop|cart|checkout|buy|price|product/.test(allText)) return 'e-commerce'
+  if (/dashboard|analytics|chart|report|data/.test(allText)) return 'analytics dashboard'
+  if (/chat|message|conversation|ai assistant/.test(allText)) return 'chat application'
+  if (/blog|article|post|news|content/.test(allText)) return 'content platform'
+  if (/todo|task|project|kanban|board/.test(allText)) return 'task management'
+  if (/form|survey|quiz|question/.test(allText)) return 'form application'
+  if (/book|appointment|schedule|calendar/.test(allText)) return 'booking application'
+  return 'web application'
+}
+
+function buildUserFlows(analysis) {
+  const flows = []
+  
+  // Primary flow: what can a user DO on this app?
+  const primaryFlow = {
+    name: `Core ${analysis.appType} workflow`,
+    steps: [`Visit the app at the root URL`]
+  }
+  
+  // If there are clickable routes, add navigation steps
+  if (analysis.routes.length > 0) {
+    primaryFlow.steps.push(`Explore navigation: ${analysis.routes.map(r => r.path).join(', ')}`)
+  }
+  
+  // If there's a chat/input, add interaction steps
+  const textareas = analysis.elements.filter(e => e.type === 'textarea' || e.type === 'input')
+  if (textareas.length > 0) {
+    textareas.forEach(t => {
+      primaryFlow.steps.push(`Fill input: "${t.placeholder || 'text field'}"`)
+    })
+  }
+  
+  // If there are buttons, add click steps
+  const buttons = analysis.elements.filter(e => e.type === 'button')
+  if (buttons.length > 0) {
+    buttons.forEach(b => {
+      primaryFlow.steps.push(`Click button: "${b.text}"`)
+    })
+  }
+  
+  flows.push(primaryFlow)
+  return flows
+}
+
+// Generate code_summary.yaml content from analysis
+function generateCodeSummaryYaml(analysis, proxyPort, appUrl, projectName, userDescription) {
+  const targetUrl = proxyPort ? `http://localhost:${proxyPort}` : appUrl
+  const parsed = new URL(appUrl)
+  
+  // Build elements description
+  const buttonsList = analysis.elements
+    .filter(e => e.type === 'button')
+    .map(e => `    - "${e.text}"`)
+    .join('\n') || '    - (auto-detect buttons)'
+    
+  const inputsList = analysis.elements
+    .filter(e => e.type === 'input' || e.type === 'textarea')
+    .map(e => `    - placeholder: "${e.placeholder}"`)
+    .join('\n') || '    - (auto-detect inputs)'
+    
+  const headingsList = analysis.elements
+    .filter(e => e.type === 'heading')
+    .slice(0, 5)
+    .map(e => `    - "${e.text}"`)
+    .join('\n') || ''
+    
+  const routesList = analysis.routes.length > 0
+    ? analysis.routes.map(r => `  - path: "${r.path}"\n    url: "${targetUrl}${r.path}"`).join('\n')
+    : `  - path: "/"\n    url: "${targetUrl}"`
+
+  return `version: "2"
+type: frontend
+app_type: "${analysis.appType}"
+project_name: "${projectName}"
+
+description: >
+  ${analysis.title}. ${analysis.description || ''} 
+  ${userDescription || ''}
+  This is a ${analysis.appType}.
+  ${analysis.hasLogin ? 'Authentication is required.' : 'No login required — this is a public app.'}
+  ${analysis.hasChat ? 'The app has a chat/conversational interface.' : ''}
+
+tech_stack:
+  - language: JavaScript/TypeScript
+  - framework: React (inferred from SPA structure)
+  - hosting: ${parsed.hostname}
+
+server:
+  frontend:
+    host: localhost
+    port: ${proxyPort || 443}
+    url: "${targetUrl}"
+    protocol: "${proxyPort ? 'http' : 'https'}"
+
+routes:
+${routesList}
+
+key_elements:
+  buttons:
+${buttonsList}
+  inputs:
+${inputsList}
+  headings:
+${headingsList}
+
+authentication:
+  required: ${analysis.hasLogin}
+  public: ${!analysis.hasLogin}
+
+user_flows:
+${analysis.userFlows.map(f => 
+  `  - name: "${f.name}"\n    steps:\n${f.steps.map((s, i) => `      ${i+1}. ${s}`).join('\n')}`
+).join('\n')}
+
+testing_notes: >
+  The app should be tested by interacting with its actual UI elements.
+  ${analysis.hasChat ? 'The app uses a conversational/chat interface — type input and submit.' : ''}
+  ${!analysis.hasLogin ? 'Do NOT look for a login page. This app is publicly accessible.' : ''}
+  Focus on the primary user flow: ${analysis.userFlows[0]?.steps?.join(' → ') || 'explore the app'}
+`
+}
+
+// Generate requirements.md for TestSprite's prd_files
+function generateRequirementsMd(analysis, appUrl, projectName, userDescription) {
+  const buttons = analysis.elements.filter(e => e.type === 'button').map(e => e.text)
+  const inputs = analysis.elements.filter(e => e.type === 'input' || e.type === 'textarea')
+  const headings = analysis.elements.filter(e => e.type === 'heading').slice(0, 5)
+  
+  return `# ${projectName} — Test Requirements
+
+## App Overview
+- **URL**: ${appUrl}
+- **Type**: ${analysis.appType}
+- **Title**: ${analysis.title}
+- **Auth Required**: ${analysis.hasLogin ? 'Yes' : 'No — public app, no login needed'}
+- **Has Chat/Conversational UI**: ${analysis.hasChat ? 'Yes' : 'No'}
+${userDescription ? `\n## User-Provided Description\n${userDescription}\n` : ''}
+## Discovered UI Elements
+
+### Buttons Found
+${buttons.length > 0 ? buttons.map(b => `- "${b}"`).join('\n') : '- (to be discovered during testing)'}
+
+### Input Fields Found
+${inputs.length > 0 ? inputs.map(i => `- Input with placeholder: "${i.placeholder}"`).join('\n') : '- (to be discovered during testing)'}
+
+### Page Headings
+${headings.length > 0 ? headings.map(h => `- ${h.text}`).join('\n') : ''}
+
+## Available Routes
+${analysis.routes.length > 0 
+  ? analysis.routes.map(r => `- ${r.path}`).join('\n')
+  : '- / (main page)'}
+
+## Primary User Flow to Test
+${analysis.userFlows[0]?.steps?.map((s, i) => `${i+1}. ${s}`).join('\n') || '1. Visit the app\n2. Interact with main features\n3. Verify expected behavior'}
+
+## Critical Test Scenarios
+1. **Happy path**: Complete the primary user flow successfully
+2. **Empty state**: What happens with no input or empty state
+3. **Error handling**: What happens when things go wrong
+4. **UI responsiveness**: Does the UI respond to user interactions
+${analysis.hasChat ? '5. **Chat interaction**: Type a message and submit, verify response appears' : ''}
+${buttons.includes('Generate Resume') ? '5. **Resume generation**: Fill in details and click Generate Resume, verify resume preview appears' : ''}
+${buttons.includes('Download as PDF') ? '6. **PDF download**: After generating, test Download as PDF button' : ''}
+
+## IMPORTANT TESTING INSTRUCTIONS
+${!analysis.hasLogin ? `- This app does NOT require login. Do NOT try to log in.
+- Start testing from the root URL directly.` : ''}
+${analysis.hasChat ? `- The primary interaction is via a CHAT/TEXT INPUT interface.
+- Type realistic content into the input field and click the submit/generate button.` : ''}
+- Use realistic test data when filling forms or inputs.
+- If the app has multiple template/variant options, test at least 2 of them.
+`
+}
+
+// Generate the smart additionalInstruction for testsprite_generate_code_and_execute
+function buildSmartInstruction(analysis, appUrl, userDescription, testEmail, testPassword) {
+  const parts = []
+  
+  // Core app description
+  parts.push(`=== APP CONTEXT ===`)
+  parts.push(`This is a "${analysis.appType}" located at ${appUrl}`)
+  parts.push(`App title: ${analysis.title}`)
+  
+  if (userDescription) {
+    parts.push(`\n=== USER DESCRIPTION ===`)
+    parts.push(userDescription)
+  }
+  
+  // Authentication guidance
+  if (!analysis.hasLogin) {
+    parts.push(`\n=== AUTHENTICATION ===`)
+    parts.push(`❌ DO NOT look for or attempt login. This app is 100% public.`)
+    parts.push(`✅ Start testing directly from: ${appUrl}`)
+  } else if (testEmail && testPassword) {
+    parts.push(`\n=== TEST CREDENTIALS ===`)
+    parts.push(`Use these EXACT credentials (do NOT use placeholder/example credentials):`)
+    parts.push(`Email: ${testEmail}`)
+    parts.push(`Password: ${testPassword}`)
+  }
+  
+  // UI elements guidance
+  const buttons = analysis.elements.filter(e => e.type === 'button')
+  if (buttons.length > 0) {
+    parts.push(`\n=== KNOWN BUTTONS TO INTERACT WITH ===`)
+    buttons.forEach(b => parts.push(`- Click button labeled: "${b.text}"`))
+  }
+  
+  const inputs = analysis.elements.filter(e => e.type === 'input' || e.type === 'textarea')
+  if (inputs.length > 0) {
+    parts.push(`\n=== KNOWN INPUTS TO FILL ===`)
+    inputs.forEach(i => {
+      parts.push(`- Fill input "${i.placeholder}" with realistic test data`)
+      if (/name/i.test(i.placeholder)) parts.push(`  (use: "Alex Johnson"`)
+      if (/work|skill|experience|education/i.test(i.placeholder)) 
+        parts.push(`  (use: "5 years as Software Engineer at Google, React/Node.js, BS Computer Science MIT")`)
+      if (/email/i.test(i.placeholder)) parts.push(`  (use: testuser@example.com)`)
+    })
+  }
+  
+  // Routes guidance
+  if (analysis.routes.length > 0) {
+    parts.push(`\n=== KNOWN ROUTES/PAGES ===`)
+    analysis.routes.forEach(r => parts.push(`- ${r.path}`))
+  }
+  
+  // User flow guidance
+  if (analysis.userFlows.length > 0) {
+    parts.push(`\n=== PRIMARY USER FLOW TO TEST ===`)
+    analysis.userFlows[0].steps.forEach((s, i) => parts.push(`${i+1}. ${s}`))
+  }
+  
+  // Chat-specific guidance
+  if (analysis.hasChat) {
+    parts.push(`\n=== CHAT INTERFACE TESTING ===`)
+    parts.push(`This app uses a conversational interface. When testing:`)
+    parts.push(`1. Find the text input or textarea`)
+    parts.push(`2. Type a realistic message (not "test" or "hello")`)
+    parts.push(`3. Click the submit/send/generate button`)
+    parts.push(`4. Wait for the AI response to appear`)
+    parts.push(`5. Verify the response is meaningful and not an error`)
+  }
+  
+  return parts.join('\n')
+}
+
+module.exports = { 
+  analyzeSite, 
+  generateCodeSummaryYaml, 
+  generateRequirementsMd,
+  buildSmartInstruction
+}
+
+═══════════════════════════════════════════════
+🔴 UPDATE mcpRunner.js TO USE siteAnalyzer
+═══════════════════════════════════════════════
+
+In server/services/mcpRunner.js, import siteAnalyzer:
+  const { analyzeSite, generateCodeSummaryYaml, 
+          generateRequirementsMd, buildSmartInstruction } = 
+    require('./siteAnalyzer')
+
+At the START of the run() method, BEFORE spawning the MCP process,
+add this analysis step:
+
+  // Step 0: Analyze the site to understand its structure
+  this.emitProgress(5, 'analyzing_site', 
+    '🔍 Analyzing your app structure...')
+  
+  const siteAnalysis = await analyzeSite(appUrl, additionalInstructions)
+  console.log('[RUNNER] Site analysis:', JSON.stringify({
+    title: siteAnalysis.title,
+    appType: siteAnalysis.appType,
+    hasLogin: siteAnalysis.hasLogin,
+    hasChat: siteAnalysis.hasChat,
+    buttons: siteAnalysis.elements.filter(e=>e.type==='button').map(e=>e.text),
+    routes: siteAnalysis.routes.map(r=>r.path)
+  }, null, 2))
+  
+  // Store analysis for later use in config creation
+  this.siteAnalysis = siteAnalysis
+
+In the createTestSpriteConfig() call (or wherever you create the 
+config files), use the analysis:
+
+  // When the proxy port is captured, create intelligent configs:
+  const codeSummaryYaml = generateCodeSummaryYaml(
+    siteAnalysis, 
+    reverseProxyPort, 
+    appUrl, 
+    projectName,
+    additionalInstructions
+  )
+  
+  const requirementsMd = generateRequirementsMd(
+    siteAnalysis, 
+    appUrl, 
+    projectName,
+    additionalInstructions
+  )
+  
+  // Write code_summary.yaml with real site data
+  fs.writeFileSync(
+    path.join(tmpDir, 'code_summary.yaml'),
+    codeSummaryYaml
+  )
+  console.log('[RUNNER] Smart code_summary.yaml written')
+  
+  // Write requirements.md to prd_files/ — TestSprite reads this!
+  fs.ensureDirSync(path.join(tmpDir, 'prd_files'))
+  fs.writeFileSync(
+    path.join(tmpDir, 'prd_files', 'requirements.md'),
+    requirementsMd
+  )
+  console.log('[RUNNER] Smart requirements.md written')
+
+Build the smart additionalInstruction:
+  const smartInstruction = buildSmartInstruction(
+    siteAnalysis, 
+    appUrl,
+    additionalInstructions,
+    testEmail,
+    testPassword
+  )
+  
+  console.log('[RUNNER] Smart instruction preview:')
+  console.log(smartInstruction.substring(0, 500))
+  
+  // Use this in testsprite_generate_code_and_execute:
+  {
+    projectName,
+    projectPath,
+    testIds: [],
+    additionalInstruction: smartInstruction,  // ← Smart, not empty!
+    serverMode: "production"
+  }
+
+Also emit a status update after analysis:
+  this.emitProgress(12, 'site_analyzed', 
+    `✅ Detected: ${siteAnalysis.appType} | ` +
+    `${siteAnalysis.hasLogin ? '🔐 Auth required' : '🌐 Public app'} | ` +
+    `${siteAnalysis.routes.length} routes found`)
+
+═══════════════════════════════════════════════
+🔴 UPDATE THE PROGRESS STEPPER IN FRONTEND
+═══════════════════════════════════════════════
+
+Add "Site Analysis" as the FIRST step in the progress stepper,
+before "Bootstrapping":
+
+  const STAGES = [
+    { id: 'analyzing_site',  label: '🔍 Analyzing App',    desc: 'Crawling site structure' },
+    { id: 'site_analyzed',   label: '✅ App Understood',   desc: 'Structure mapped' },
+    { id: 'bootstrapping',   label: '⚙️ Setup',            desc: 'Configuring TestSprite' },
+    { id: 'analyzing',       label: '📋 Code Analysis',   desc: 'Reading codebase' },
+    { id: 'generating_prd',  label: '📄 Requirements',    desc: 'Building test plan' },
+    { id: 'planning',        label: '🗺️ Test Planning',   desc: 'Generating test cases' },
+    { id: 'executing',       label: '🧪 Running Tests',   desc: 'Testing your app' },
+    { id: 'reporting',       label: '📊 Report',          desc: 'Compiling results' },
+    { id: 'complete',        label: '🏁 Done',            desc: 'Results ready' },
+  ]
+
+═══════════════════════════════════════════════
+🎨 UPDATE THE SUBMISSION FORM — ADD APP DESCRIPTION
+═══════════════════════════════════════════════
+
+In client/src/pages/Home.jsx, rename "Focus Area (optional)" to 
+"Tell us about your app (optional)" with better placeholder:
+
+  <textarea
+    value={additionalInstructions}
+    onChange={e => setAdditionalInstructions(e.target.value)}
+    placeholder={`Describe your app's main user flow. Examples:
+• "Click a template card → fill the chat → click Generate Resume"
+• "It's a todo app — add tasks, mark complete, delete them"
+• "E-commerce site — browse products, add to cart, checkout"
+• "No login needed — just a public tool"`}
+    rows={4}
+    className="w-full px-4 py-3 bg-gray-800 border border-gray-700 
+               rounded-xl text-gray-200 resize-none
+               focus:border-purple-500 focus:outline-none text-sm"
+  />
+  <p className="text-xs text-gray-500 mt-1">
+    💡 The more you describe, the smarter TestSprite becomes. 
+    Our AI will also auto-analyze your app's structure.
+  </p>
+
+═══════════════════════════════════════════════
+✅ HOW THIS FIXES SKILLSHEET SPECIFICALLY:
+═══════════════════════════════════════════════
+
+For https://skillsheett.netlify.app, the analyzer will:
+
+1. Crawl the landing page and find:
+   - Title: "Skill Sheet - A Resume Builder"
+   - Buttons: "Coral", "Modern", "Serif", "Modern Writer" (template cards)
+   - Routes: /build/coral, /build/modern, /build/serif, /build/modern-writer
+   - NO login detected
+
+2. Crawl /build/modern and find:
+   - Textarea: "Tell me about your work, skills, and education..."
+   - Button: "Generate Resume"
+   - Button: "Download as PDF"
+   - Has chat interface: YES
+
+3. Generate smart code_summary.yaml saying:
+   - App type: "resume builder"
+   - No login required
+   - Routes: /, /build/modern, /build/coral, etc.
+   - User flow: visit home → click template → fill chat → generate
+
+4. Generate smartInstruction saying:
+   "DO NOT look for login. Visit /, click Modern template card,
+    fill 'Tell me about your work...' with 'John Smith, Software 
+    Engineer, 5 years at Google', click Generate Resume,
+    verify resume appears in preview panel"
+
+5. TestSprite generates CORRECT tests that:
+   ✅ Navigate to the right page
+   ✅ Click the template card
+   ✅ Fill the chat input with real data
+   ✅ Click Generate Resume
+   ✅ Verify the resume appears
+   ✅ Test Download as PDF
+   Instead of: ❌ Looking for login ❌ Looking for dashboard tabs
+
+Apply all changes. Create siteAnalyzer.js first, then update
+mcpRunner.js to use it, then update the frontend form.

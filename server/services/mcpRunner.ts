@@ -3,6 +3,7 @@ import { Server as SocketIOServer } from "socket.io";
 import { storage } from "../storage";
 import { cloneRepo, cleanupRepo } from "./repoManager";
 import { calculateScore } from "./scoreCalculator";
+import { analyzeSite, generateCodeSummaryYaml, generateRequirementsMd, buildSmartInstruction } from "./siteAnalyzer";
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as http from "http";
@@ -127,6 +128,23 @@ class MCPSession {
       try {
         await storage.updateSession(this.sessionId, { status: "running" });
 
+        // ── STEP 0: Pre-flight site analysis ──────────────────────────────
+        this.emitStatus("analyzing_site", "🔍 Analyzing your app structure...", 5);
+        const siteAnalysis = await analyzeSite(appUrl, additionalInstructions || "");
+        console.log("[MCP] Site analysis:", JSON.stringify({
+          title: siteAnalysis.title,
+          appType: siteAnalysis.appType,
+          hasLogin: siteAnalysis.hasLogin,
+          hasChat: siteAnalysis.hasChat,
+          buttons: siteAnalysis.elements.filter(e => e.type === "button").map(e => e.text),
+          routes: siteAnalysis.routes.map(r => r.path),
+        }, null, 2));
+        this.emitStatus(
+          "site_analyzed",
+          `✅ Detected: ${siteAnalysis.appType} | ${siteAnalysis.hasLogin ? "🔐 Auth required" : "🌐 Public app"} | ${siteAnalysis.routes.length} routes found`,
+          12
+        );
+
         const fakeBinDir = "/tmp/fake-bin";
         await fs.mkdir(fakeBinDir, { recursive: true });
         for (const cmd of ["xdg-open", "open"]) {
@@ -144,28 +162,9 @@ class MCPSession {
         const proxyPort = await this.startReverseProxy(appUrl);
         const localEndpoint = `http://localhost:${proxyPort}/`;
 
-        // Change 3: Smart needLogin detection — check URL patterns even when not explicitly set
-        const detectNeedsLogin = (repoUrl?: string | null, appUrl2?: string, instr?: string | null) => {
-          const text = `${repoUrl || ""} ${appUrl2 || ""} ${instr || ""}`.toLowerCase();
-          return text.includes("login") || text.includes("auth") || text.includes("sign") ||
-                 text.includes("dashboard") || text.includes("account") || text.includes("signin");
-        };
-        const needLogin = needLoginExplicit || detectNeedsLogin(undefined, appUrl, additionalInstructions);
-        console.log(`[MCP] needLogin=${needLogin}, hasCredentials=${!!(testEmail && testPassword)}`);
-
-        // Change 2: Build fullInstruction with credentials baked in (most critical change)
-        let fullInstruction = additionalInstructions || "";
-        if (testEmail && testPassword) {
-          fullInstruction = `TEST CREDENTIALS (use these EXACT credentials for all login steps):
-- Email: ${testEmail}
-- Password: ${testPassword}
-- Login URL: ${appUrl}/login
-
-DO NOT use placeholder or example credentials. Use ONLY the credentials provided above.
-
-${fullInstruction}`.trim();
-          console.log(`[MCP] Credentials injected into additionalInstruction for ${testEmail}`);
-        }
+        // Use siteAnalysis.hasLogin (from real crawl) as primary needLogin signal
+        const needLogin = needLoginExplicit || siteAnalysis.hasLogin;
+        console.log(`[MCP] needLogin=${needLogin} (explicit=${needLoginExplicit}, crawled=${siteAnalysis.hasLogin}), hasCredentials=${!!(testEmail && testPassword)}`);
 
         // Include all URL fields so TestSprite uses proxy URL in generated test code (not vite.config port)
         const config: Record<string, unknown> = {
@@ -192,18 +191,22 @@ ${fullInstruction}`.trim();
         console.log(`[MCP] Reverse proxy on port ${proxyPort} → ${appUrl}`);
         console.log(`[MCP] config.json written with appUrl: ${localEndpoint}`);
 
-        // Create v2 code_summary.yaml (required by TestSprite PRD generation)
-        // Pass localEndpoint so the YAML server URL overrides anything in the cloned repo's vite.config
-        const codeSummary = await this.generateCodeSummary(projectPath, projectName, appUrl, localEndpoint, proxyPort);
+        // ── SMART config files using siteAnalyzer data ─────────────────────
+        const codeSummary = generateCodeSummaryYaml(siteAnalysis, proxyPort, appUrl, projectName, additionalInstructions || "");
         await fs.writeFile(path.join(testspriteDir, "code_summary.yaml"), codeSummary);
+        console.log("[MCP] Smart code_summary.yaml written from site analysis");
 
-        // Create raw PRD files (required by generate_standardized_prd)
         const prdDir = path.join(testspriteDir, "prd_files");
         await fs.mkdir(prdDir, { recursive: true });
-        const rawPrd = await this.generateRawPRD(projectPath, projectName, appUrl);
+        const rawPrd = generateRequirementsMd(siteAnalysis, appUrl, projectName, additionalInstructions || "");
         await fs.writeFile(path.join(prdDir, "requirements.md"), rawPrd);
+        console.log("[MCP] Smart requirements.md written from site analysis");
 
-        console.log("[MCP] Pre-created TestSprite config + code_summary.yaml");
+        // Build the full smart instruction (replaces credential-injected fullInstruction)
+        const smartInstruction = buildSmartInstruction(siteAnalysis, appUrl, additionalInstructions, testEmail, testPassword);
+        console.log("[MCP] Smart instruction preview:", smartInstruction.substring(0, 400));
+
+        console.log("[MCP] Pre-created TestSprite config + smart code_summary.yaml + requirements.md");
 
         this.childProcess = spawn("npx", ["-y", "@testsprite/testsprite-mcp@latest"], {
           env: {
@@ -301,7 +304,7 @@ ${fullInstruction}`.trim();
               projectName,
               projectPath,
               testIds: [],
-              additionalInstruction: fullInstruction,  // ← includes credentials when provided
+              additionalInstruction: smartInstruction,  // ← site-aware smart instruction
               serverMode: "production",
             });
             const text = this.extractTextFromResult(result);
