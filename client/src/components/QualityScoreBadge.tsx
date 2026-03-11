@@ -1,91 +1,82 @@
 import { motion } from "framer-motion";
-import { Trophy } from "lucide-react";
 
 interface QualityScoreBadgeProps {
   score: number;
   grade: string;
+  passed?: number;
+  failed?: number;
+  total?: number;
 }
 
-export function QualityScoreBadge({ score, grade }: QualityScoreBadgeProps) {
+export function QualityScoreBadge({ score, grade, passed = 0, failed = 0, total = 0 }: QualityScoreBadgeProps) {
   const normalizedScore = Math.max(0, Math.min(100, score));
-  const circumference = 2 * Math.PI * 45; // r=45
-  const strokeDashoffset = circumference - (normalizedScore / 100) * circumference;
+  const circumference = 2 * Math.PI * 54;
+  const dashOffset = circumference * (1 - normalizedScore / 100);
 
-  let colorClass = "text-red-500";
-  let strokeClass = "stroke-red-500";
-  let glowClass = "shadow-[0_0_30px_rgba(239,68,68,0.2)]";
+  const color = normalizedScore >= 90 ? "#22c55e"
+    : normalizedScore >= 75 ? "#eab308"
+    : normalizedScore >= 50 ? "#f97316"
+    : "#ef4444";
 
-  if (normalizedScore >= 90) {
-    colorClass = "text-emerald-400";
-    strokeClass = "stroke-emerald-400";
-    glowClass = "shadow-[0_0_40px_rgba(52,211,153,0.25)]";
-  } else if (normalizedScore >= 80) {
-    colorClass = "text-yellow-400";
-    strokeClass = "stroke-yellow-400";
-    glowClass = "shadow-[0_0_30px_rgba(250,204,21,0.2)]";
-  } else if (normalizedScore >= 70) {
-    colorClass = "text-orange-400";
-    strokeClass = "stroke-orange-400";
-    glowClass = "shadow-[0_0_30px_rgba(251,146,60,0.2)]";
-  }
+  const verdict = normalizedScore >= 90 ? "✅ Ship It! Production Ready"
+    : normalizedScore >= 75 ? "🟡 Almost Ready — Fix Minor Issues"
+    : normalizedScore >= 50 ? "⚠️ Needs Fixes Before Shipping"
+    : normalizedScore >= 11 ? "❌ Not Ready to Ship"
+    : "🚨 Critical Issues Detected";
 
   return (
-    <div className="relative flex flex-col items-center justify-center">
-      <div className={`relative flex items-center justify-center w-48 h-48 rounded-full bg-background ${glowClass}`}>
-        {/* Background Circle */}
-        <svg className="absolute inset-0 w-full h-full transform -rotate-90">
-          <circle
-            cx="96"
-            cy="96"
-            r="45"
-            className="stroke-white/5"
-            strokeWidth="8"
-            fill="none"
-          />
-          {/* Animated Foreground Circle */}
+    <div className="flex flex-col items-center gap-3">
+      <div className="relative">
+        <svg width="160" height="160" className="-rotate-90">
+          <circle cx="80" cy="80" r="54" fill="none" stroke="#1e1e2e" strokeWidth="12" />
           <motion.circle
-            initial={{ strokeDashoffset: circumference }}
-            animate={{ strokeDashoffset }}
-            transition={{ duration: 1.5, ease: "easeOut", delay: 0.2 }}
-            cx="96"
-            cy="96"
-            r="45"
-            className={strokeClass}
-            strokeWidth="8"
+            cx="80" cy="80" r="54"
             fill="none"
+            stroke={color}
+            strokeWidth="12"
             strokeLinecap="round"
-            style={{ strokeDasharray: circumference }}
+            strokeDasharray={circumference}
+            initial={{ strokeDashoffset: circumference }}
+            animate={{ strokeDashoffset: dashOffset }}
+            transition={{ duration: 1.5, ease: "easeOut", delay: 0.2 }}
           />
         </svg>
-        
         <div className="absolute inset-0 flex flex-col items-center justify-center">
-          <motion.span 
+          <motion.span
             initial={{ scale: 0.5, opacity: 0 }}
             animate={{ scale: 1, opacity: 1 }}
             transition={{ duration: 0.5, delay: 0.5 }}
-            className={`text-5xl font-display font-bold ${colorClass}`}
+            className="text-4xl font-black leading-none"
+            style={{ color }}
           >
-            {grade}
+            {normalizedScore}
           </motion.span>
-          <motion.span 
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 1 }}
-            transition={{ delay: 1 }}
-            className="text-sm font-medium text-muted-foreground mt-1"
-          >
-            {score}/100
-          </motion.span>
+          <span className="text-xs text-muted-foreground font-medium mt-0.5">/ 100</span>
         </div>
       </div>
-      
-      <motion.div 
-        initial={{ y: 10, opacity: 0 }}
-        animate={{ y: 0, opacity: 1 }}
-        transition={{ delay: 1.2 }}
-        className={`mt-4 px-4 py-1.5 rounded-full border border-white/10 bg-white/5 flex items-center gap-2 ${colorClass}`}
+
+      <motion.div
+        initial={{ opacity: 0, y: 6 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ delay: 0.8 }}
+        className="px-4 py-1 rounded-full text-sm font-bold"
+        style={{ background: color + "20", color, border: `1px solid ${color}40` }}
       >
-        <Trophy className="w-4 h-4" />
-        <span className="text-sm font-semibold tracking-wide uppercase">AI Quality Score</span>
+        Grade {grade}
+      </motion.div>
+
+      <motion.div
+        initial={{ opacity: 0 }}
+        animate={{ opacity: 1 }}
+        transition={{ delay: 1 }}
+        className="text-center"
+      >
+        <p className="text-white font-semibold text-base leading-snug">{verdict}</p>
+        {total > 0 && (
+          <p className="text-muted-foreground text-sm mt-1">
+            {failed} issue{failed !== 1 ? "s" : ""} found across {total} test flows
+          </p>
+        )}
       </motion.div>
     </div>
   );

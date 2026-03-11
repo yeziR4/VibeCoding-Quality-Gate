@@ -5,6 +5,8 @@ export interface EnrichedTestCase {
   category: string;
   error: string | null;
   description: string | null;
+  visualizationUrl: string | null;
+  assertions: string[];
 }
 
 export interface ScoreResult {
@@ -16,6 +18,69 @@ export interface ScoreResult {
   verdict: string;
   testCases: EnrichedTestCase[];
   testsExecuted: boolean;
+}
+
+interface MarkdownTestInfo {
+  id: string;
+  visualizationUrl: string | null;
+  assertions: string[];
+  status: string | null;
+}
+
+function parseMarkdownForTestInfo(markdown: string): Map<string, MarkdownTestInfo> {
+  const map = new Map<string, MarkdownTestInfo>();
+  if (!markdown) return map;
+
+  // Split by "Test TC" or "### TC" to get each test block
+  const blocks = markdown.split(/(?=(?:Test\s+TC|#{1,4}\s*TC)\d+)/gi).filter(b => b.trim().length > 20);
+
+  for (const block of blocks) {
+    const idMatch = block.match(/(?:Test\s+|#{1,4}\s*)(TC\d+)/i);
+    if (!idMatch) continue;
+
+    const id = idMatch[1].toUpperCase();
+
+    // Extract visualization URL
+    const vizMatch = block.match(/https:\/\/www\.testsprite\.com\/dashboard\/[^\s\n)>"']+/);
+
+    // Extract status
+    const statusMatch = block.match(/\*\*?Status:?\*\*?\s*(❌\s*Failed|✅\s*Passed|⚠️\s*Partial)/i);
+    let status: string | null = null;
+    if (statusMatch) {
+      status = statusMatch[1].includes("Passed") ? "passed" : statusMatch[1].includes("Partial") ? "partial" : "failed";
+    }
+
+    // Extract assertions / bullet points
+    const assertions: string[] = [];
+    const bulletMatches = block.matchAll(/^[•\-\*]\s*(.+)$/gm);
+    for (const m of bulletMatches) {
+      const text = m[1].trim();
+      if (text.length > 5 && !text.startsWith("http")) assertions.push(text);
+    }
+    const assertionMatches = block.matchAll(/ASSERTION[S]?:\s*(.+)/g);
+    for (const m of assertionMatches) assertions.push(m[1].trim());
+
+    const vizUrl = vizMatch ? vizMatch[0] : null;
+
+    // The viz URL ends with the test case UUID: .../tests/PROJECT_UUID/TEST_CASE_UUID
+    // This is the BEST way to match with testCases array (which uses UUIDs as IDs)
+    let uuidFromUrl: string | null = null;
+    if (vizUrl) {
+      const uuidMatch = vizUrl.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
+      if (uuidMatch) uuidFromUrl = uuidMatch[1];
+    }
+
+    const info = { id, visualizationUrl: vizUrl, assertions: assertions.slice(0, 3), status };
+    map.set(id, info);  // Index by TC-style ID (TC025)
+    if (uuidFromUrl) map.set(uuidFromUrl, info);  // ALSO index by UUID for direct match
+  }
+
+  console.log(`[SCORE] Parsed ${map.size} test blocks from markdown`);
+  if (map.size > 0) {
+    const sample = [...map.entries()][0];
+    console.log(`[SCORE] Sample: ${sample[0]} → vizUrl=${sample[1].visualizationUrl?.substring(0, 60)} assertions=${sample[1].assertions.length}`);
+  }
+  return map;
 }
 
 function extractCategory(title: string): string {
@@ -193,15 +258,33 @@ export function calculateScore(testResultsData: any, reportMarkdown: string | nu
     }
   }
 
-  // Build enriched test cases for frontend display
-  const enrichedTestCases: EnrichedTestCase[] = testCases.map((t: any) => ({
-    id: t.testId || t.id || String(t.title || "").split("-")[0].trim(),
-    name: t.title || t.name || t.testName || "Unknown Test",
-    status: String(t.status || t.result || t.executionStatus || t.testStatus || (typeof t.passed === "boolean" ? (t.passed ? "passed" : "failed") : "not_executed")).toLowerCase(),
-    category: t.category || t.type || extractCategory(t.title || t.name || ""),
-    error: t.errorMessage || t.error || t.failureReason || t.message || null,
-    description: t.description || null,
-  }));
+  // Parse markdown for visualization URLs and assertion details
+  const mdInfo = parseMarkdownForTestInfo(reportMarkdown || "");
+
+  // Build enriched test cases for frontend display, merging markdown data
+  const enrichedTestCases: EnrichedTestCase[] = testCases.map((t: any) => {
+    const rawId = t.testId || t.id || String(t.title || "").split("-")[0].trim();
+    // Extract TC-style ID from title for markdown matching (e.g. "TC001")
+    const tcMatch = String(t.title || t.name || "").match(/TC(\d+)/i);
+    const tcId = tcMatch ? `TC${tcMatch[1].padStart(3, "0")}` : rawId;
+    const mdData = mdInfo.get(tcId) || mdInfo.get(rawId) || null;
+
+    const rawStatus = String(t.status || t.result || t.executionStatus || t.testStatus || "").toLowerCase();
+    const statusFromMd = mdData?.status;
+    const statusFromBool = typeof t.passed === "boolean" ? (t.passed ? "passed" : "failed") : null;
+    const finalStatus = rawStatus || statusFromMd || statusFromBool || "not_executed";
+
+    return {
+      id: rawId,
+      name: (t.title || t.name || t.testName || "Unknown Test").replace(/^TC\d+\s*[-–:]\s*/i, ""),
+      status: finalStatus,
+      category: t.category || t.type || extractCategory(t.title || t.name || ""),
+      error: t.errorMessage || t.error || t.failureReason || t.message || null,
+      description: t.description || null,
+      visualizationUrl: mdData?.visualizationUrl || null,
+      assertions: mdData?.assertions || [],
+    };
+  });
 
   const executedTotal = testsExecuted ? total : 0;
   const score = executedTotal > 0 ? Math.round((passed / executedTotal) * 100) : 0;

@@ -1,0 +1,414 @@
+The tool is working correctly — 30 tests ran and real results came back 
+from TestSprite. Now we need to make the UI look polished and impressive 
+for a hackathon demo. Do ALL of these UI improvements:
+
+═══════════════════════════════════════════════
+🎨 FIX 1 — MAKE TESTSPRITE VISUALIZATION LINKS CLICKABLE BUTTONS
+═══════════════════════════════════════════════
+
+The test report markdown contains lines like:
+  "Test Visualization and Result: https://www.testsprite.com/dashboard/mcp/tests/..."
+
+These are LIVE links to video recordings of each test running.
+They are the most impressive feature of the entire report.
+
+In the scoreCalculator.js, when parsing each test case from the 
+markdown, extract these URLs:
+
+  function parseMarkdownReport(markdown) {
+    const tests = []
+    // Split by "Test TC" to get each test block
+    const blocks = markdown.split(/(?=Test TC\d+)/g).filter(b => b.trim())
+    
+    blocks.forEach(block => {
+      const titleMatch = block.match(/Test (TC\d+[^\n]*)/)
+      const statusMatch = block.match(/Status: (❌ Failed|✅ Passed)/)
+      const vizMatch = block.match(/https:\/\/www\.testsprite\.com\/dashboard\/[^\s\n]+/)
+      const errorLines = []
+      
+      // Extract bullet point assertions/errors
+      const assertionMatches = block.matchAll(/^[•\-\*]\s*(.+)$/gm)
+      for (const m of assertionMatches) errorLines.push(m[1])
+      
+      // Also grab lines starting with ASSERTION:
+      const assertionMatches2 = block.matchAll(/ASSERTION:\s*(.+)/g)
+      for (const m of assertionMatches2) errorLines.push(m[1])
+      
+      if (titleMatch) {
+        tests.push({
+          id: titleMatch[1].split(' ')[0],
+          name: titleMatch[1].replace(/^TC\d+\s*[-–]\s*/, '').trim(),
+          status: statusMatch?.[1]?.includes('Passed') ? 'passed' : 'failed',
+          visualizationUrl: vizMatch?.[0] || null,
+          assertions: errorLines.slice(0, 3), // top 3 findings
+        })
+      }
+    })
+    return tests
+  }
+
+Pass these parsed tests back as parsedTests in the score result.
+
+In client/src/pages/Report.jsx, render the visualization URL as 
+a button on each test row:
+
+  {tc.visualizationUrl && (
+    <a
+      href={tc.visualizationUrl}
+      target="_blank"
+      rel="noopener noreferrer"
+      className="inline-flex items-center gap-1.5 px-3 py-1.5 
+                 bg-purple-600/20 hover:bg-purple-600/40 
+                 border border-purple-500/40 hover:border-purple-400
+                 text-purple-300 text-xs font-medium rounded-full 
+                 transition-all duration-200 whitespace-nowrap"
+    >
+      🎬 Watch Test
+    </a>
+  )}
+
+═══════════════════════════════════════════════
+🎨 FIX 2 — ADD "BUGS FOUND" INTELLIGENCE PANEL
+═══════════════════════════════════════════════
+
+Add a new section in Report.jsx called "🔍 Issues Found" that 
+appears ABOVE the test table when score < 75:
+
+  {session.score < 75 && session.total > 0 && (
+    <div className="mb-6">
+      <h3 className="text-lg font-semibold text-white mb-3 flex items-center gap-2">
+        🔍 Key Issues Found
+      </h3>
+      <div className="space-y-3">
+        {getTopIssues(session.testCases).map((issue, i) => (
+          <div key={i} 
+               className="flex items-start gap-3 p-4 
+                          bg-red-950/30 border border-red-800/40 
+                          rounded-xl">
+            <span className="text-red-400 text-lg mt-0.5">❌</span>
+            <div>
+              <div className="text-red-300 font-medium text-sm">
+                {issue.pattern}
+              </div>
+              <div className="text-red-200/60 text-xs mt-1">
+                Affects {issue.count} test{issue.count > 1 ? 's' : ''} — {issue.suggestion}
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    </div>
+  )}
+
+  function getTopIssues(testCases) {
+    if (!testCases?.length) return []
+    const issues = []
+    const failed = testCases.filter(t => t.status !== 'passed')
+    
+    // Detect auth issues
+    const authIssues = failed.filter(t => 
+      t.assertions?.some(a => /login|sign.?in|auth|credential/i.test(a))
+    )
+    if (authIssues.length > 2) {
+      issues.push({
+        pattern: 'Authentication blocks most test flows',
+        count: authIssues.length,
+        suggestion: 'Consider providing test credentials in Additional Instructions, or test a page that does not require login'
+      })
+    }
+    
+    // Detect navigation issues
+    const navIssues = failed.filter(t =>
+      t.assertions?.some(a => /not found|not present|not visible|not accessible/i.test(a))
+    )
+    if (navIssues.length > 2) {
+      issues.push({
+        pattern: 'UI elements not found by automated tests',
+        count: navIssues.length,
+        suggestion: 'Add data-testid attributes to key elements to improve test reliability'
+      })
+    }
+    
+    // Detect landing page issue
+    const landingIssues = failed.filter(t =>
+      t.assertions?.some(a => /marketing|landing|hero|not.*authenticated/i.test(a))
+    )
+    if (landingIssues.length > 0) {
+      issues.push({
+        pattern: 'App shows marketing page instead of application shell',
+        count: landingIssues.length,
+        suggestion: 'Direct URL should load the app directly, not a marketing landing page'
+      })
+    }
+    
+    return issues.slice(0, 4)
+  }
+
+═══════════════════════════════════════════════
+🎨 FIX 3 — IMPROVE THE SCORE BADGE + VERDICT
+═══════════════════════════════════════════════
+
+The score badge needs to be more visually impressive. 
+Update QualityScoreBadge.jsx:
+
+1. Add animated SVG ring that fills based on score:
+   - Red: 0-49, Orange: 50-74, Yellow: 75-89, Green: 90-100
+   
+2. Below the score number, add a "verdict" line:
+   - 0-10:   "🚨 Critical Issues Detected"
+   - 11-49:  "❌ Not Ready to Ship"
+   - 50-74:  "⚠️ Needs Fixes Before Shipping"
+   - 75-89:  "🟡 Almost Ready — Fix Minor Issues"
+   - 90-100: "✅ Ship It! Production Ready"
+
+3. Add a stat line: "X issues found across Y test flows"
+
+Full component:
+
+  export function QualityScoreBadge({ score, grade, passed, failed, total }) {
+    const circumference = 2 * Math.PI * 54  // radius 54
+    const fillPercent = score / 100
+    const dashOffset = circumference * (1 - fillPercent)
+    
+    const color = score >= 90 ? '#22c55e' 
+                : score >= 75 ? '#eab308' 
+                : score >= 50 ? '#f97316' 
+                : '#ef4444'
+    
+    const verdict = score >= 90 ? '✅ Ship It! Production Ready'
+                  : score >= 75 ? '🟡 Almost Ready — Fix Minor Issues'
+                  : score >= 50 ? '⚠️ Needs Fixes Before Shipping'
+                  : score >= 11 ? '❌ Not Ready to Ship'
+                  : '🚨 Critical Issues Detected'
+    
+    return (
+      <div className="flex flex-col items-center gap-4">
+        <div className="relative">
+          <svg width="160" height="160" className="-rotate-90">
+            {/* Background ring */}
+            <circle cx="80" cy="80" r="54" 
+              fill="none" stroke="#1e1e2e" strokeWidth="12"/>
+            {/* Score ring */}
+            <circle cx="80" cy="80" r="54"
+              fill="none" 
+              stroke={color} 
+              strokeWidth="12"
+              strokeLinecap="round"
+              strokeDasharray={circumference}
+              strokeDashoffset={dashOffset}
+              style={{ transition: 'stroke-dashoffset 1.5s ease-in-out' }}
+            />
+          </svg>
+          {/* Score number in center */}
+          <div className="absolute inset-0 flex flex-col items-center justify-center">
+            <span className="text-4xl font-black" style={{ color }}>
+              {score}
+            </span>
+            <span className="text-xs text-gray-400 font-medium">/ 100</span>
+          </div>
+        </div>
+        
+        {/* Grade badge */}
+        <div className="px-4 py-1 rounded-full text-sm font-bold"
+             style={{ background: color + '20', color, border: `1px solid ${color}40` }}>
+          Grade {grade}
+        </div>
+        
+        {/* Verdict */}
+        <div className="text-center">
+          <p className="text-white font-semibold text-lg">{verdict}</p>
+          {total > 0 && (
+            <p className="text-gray-400 text-sm mt-1">
+              {failed} issue{failed !== 1 ? 's' : ''} found across {total} test flows
+            </p>
+          )}
+        </div>
+      </div>
+    )
+  }
+
+═══════════════════════════════════════════════
+🎨 FIX 4 — IMPROVE THE TEST RESULTS TABLE
+═══════════════════════════════════════════════
+
+The current table needs to be more readable. Update TestResultsTable:
+
+1. Group tests by category with collapsible sections:
+
+  {Object.entries(groupByCategory(testCases)).map(([cat, tests]) => (
+    <details key={cat} open={tests.some(t => t.status !== 'passed')} 
+             className="mb-4">
+      <summary className="flex items-center justify-between 
+                           cursor-pointer p-3 rounded-xl
+                           bg-gray-800/60 hover:bg-gray-800 
+                           transition-colors select-none">
+        <div className="flex items-center gap-3">
+          <span className="font-semibold text-gray-200">{cat}</span>
+          <span className="text-sm text-gray-400">
+            {tests.filter(t => t.status === 'passed').length}/{tests.length} passed
+          </span>
+        </div>
+        <div className="w-24 h-2 bg-gray-700 rounded-full overflow-hidden">
+          <div className="h-full rounded-full transition-all"
+               style={{ 
+                 width: `${(tests.filter(t=>t.status==='passed').length/tests.length)*100}%`,
+                 background: tests.every(t => t.status === 'passed') ? '#22c55e' : '#ef4444'
+               }}
+          />
+        </div>
+      </summary>
+      
+      <div className="mt-2 space-y-2 pl-2">
+        {tests.map((tc, i) => (
+          <div key={i} className={`p-3 rounded-lg border ${
+            tc.status === 'passed' 
+              ? 'bg-green-950/20 border-green-900/40' 
+              : 'bg-red-950/20 border-red-900/40'
+          }`}>
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-2 flex-1 min-w-0">
+                <span className="mt-0.5 flex-shrink-0">
+                  {tc.status === 'passed' ? '✅' : '❌'}
+                </span>
+                <div className="min-w-0">
+                  <p className="text-sm font-medium text-gray-200 truncate">
+                    {tc.name}
+                  </p>
+                  {tc.status !== 'passed' && tc.assertions?.[0] && (
+                    <p className="text-xs text-red-300/70 mt-1 line-clamp-2">
+                      {tc.assertions[0]}
+                    </p>
+                  )}
+                </div>
+              </div>
+              {tc.visualizationUrl && (
+                <a href={tc.visualizationUrl} target="_blank" rel="noopener noreferrer"
+                   className="flex-shrink-0 px-2.5 py-1 text-xs font-medium
+                              bg-purple-600/20 hover:bg-purple-500/30
+                              border border-purple-500/30 text-purple-300
+                              rounded-full transition-all whitespace-nowrap">
+                  🎬 Watch
+                </a>
+              )}
+            </div>
+          </div>
+        ))}
+      </div>
+    </details>
+  ))}
+
+═══════════════════════════════════════════════
+🎨 FIX 5 — ADD HERO STATS BAR ON REPORT PAGE
+═══════════════════════════════════════════════
+
+At the very top of the Report page, add a full-width colored header 
+that shows key stats at a glance:
+
+  <div className="w-full rounded-2xl p-6 mb-8"
+       style={{ background: 'linear-gradient(135deg, #0f0f1a 0%, #1a0a2e 100%)',
+                border: '1px solid #2d1b4e' }}>
+    
+    <div className="flex items-start justify-between flex-wrap gap-6">
+      {/* Left: Score */}
+      <QualityScoreBadge 
+        score={session.score} 
+        grade={session.grade}
+        passed={session.passed}
+        failed={session.failed}
+        total={session.total}
+      />
+      
+      {/* Right: Stats grid */}
+      <div className="grid grid-cols-2 gap-4 flex-1 max-w-md">
+        {[
+          { label: 'Tests Run', value: session.total, icon: '🧪', color: '#a78bfa' },
+          { label: 'Passed', value: session.passed, icon: '✅', color: '#22c55e' },
+          { label: 'Failed', value: session.failed, icon: '❌', color: '#ef4444' },
+          { label: 'Pass Rate', value: `${session.total > 0 ? Math.round((session.passed/session.total)*100) : 0}%`, icon: '📊', color: '#f59e0b' },
+        ].map(stat => (
+          <div key={stat.label} 
+               className="bg-white/5 rounded-xl p-4 border border-white/10">
+            <div className="text-2xl mb-1">{stat.icon}</div>
+            <div className="text-2xl font-black" style={{ color: stat.color }}>
+              {stat.value}
+            </div>
+            <div className="text-xs text-gray-400 mt-0.5">{stat.label}</div>
+          </div>
+        ))}
+      </div>
+    </div>
+    
+    {/* Project info bar */}
+    <div className="mt-6 pt-4 border-t border-white/10 
+                    flex flex-wrap gap-4 text-sm text-gray-400">
+      <span>🌐 <span className="text-gray-200">{session.appUrl}</span></span>
+      {session.repoUrl && (
+        <span>📦 <a href={session.repoUrl} target="_blank" 
+                     className="text-purple-400 hover:text-purple-300">
+          {session.repoUrl.replace('https://github.com/', '')}
+        </a></span>
+      )}
+      <span>🕐 Tested {new Date(session.completedAt).toLocaleString()}</span>
+      <span className="ml-auto text-purple-400 font-medium">
+        Powered by TestSprite MCP 🤖
+      </span>
+    </div>
+  </div>
+
+═══════════════════════════════════════════════
+🎨 FIX 6 — ADD SHARE + COPY REPORT BUTTON
+═══════════════════════════════════════════════
+
+Add a sticky "Share" button at the bottom right corner of the Report page:
+
+  <div className="fixed bottom-6 right-6 flex flex-col gap-2 z-50">
+    <button
+      onClick={() => {
+        navigator.clipboard.writeText(window.location.href)
+        toast.success('Report link copied! 🔗')
+      }}
+      className="flex items-center gap-2 px-4 py-3 
+                 bg-purple-600 hover:bg-purple-500
+                 text-white font-semibold rounded-xl 
+                 shadow-lg shadow-purple-900/50
+                 transition-all active:scale-95"
+    >
+      🔗 Share Report
+    </button>
+    <a
+      href="/"
+      className="flex items-center justify-center gap-2 px-4 py-3 
+                 bg-gray-800 hover:bg-gray-700
+                 text-gray-200 font-medium rounded-xl
+                 border border-gray-700 transition-all"
+    >
+      + New Check
+    </a>
+  </div>
+
+═══════════════════════════════════════════════
+✅ ALSO: PARSE MARKDOWN REPORT IN BACKEND
+═══════════════════════════════════════════════
+
+In server/services/mcpRunner.js or scoreCalculator.js, when we have 
+reportMarkdown, parse it to extract per-test visualization URLs and 
+assertions, then merge with the testCases array from test_results.json.
+
+The markdown has this pattern per test:
+  Test TCxxx Title text
+  Test Visualization and Result: https://www.testsprite.com/...
+  Status: ❌ Failed / ✅ Passed
+  ASSERTIONS:
+  • First assertion text
+  • Second assertion text
+
+Extract the visualizationUrl for each test and add it to the 
+corresponding test case object so the frontend can render the 
+"Watch Test" button.
+
+Match by test ID (TCxxx) between markdown blocks and testCases array.
+
+Apply all 6 UI fixes now. The backend logic is already working 
+correctly. Focus entirely on making the report page look impressive 
+and surfacing the rich data we already have, especially the 
+🎬 Watch Test links.
