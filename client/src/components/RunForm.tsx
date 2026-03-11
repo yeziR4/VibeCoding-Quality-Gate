@@ -1,9 +1,9 @@
-import { useState } from "react";
+import { useState, useEffect } from "react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { v4 as uuidv4 } from "uuid";
-import { motion } from "framer-motion";
-import { Terminal, Github, Link as LinkIcon, Target, Loader2, Zap } from "lucide-react";
+import { motion, AnimatePresence } from "framer-motion";
+import { Terminal, Github, Link as LinkIcon, Target, Loader2, Zap, KeyRound, ChevronDown, ChevronUp, UserRound, LockKeyhole, LogIn } from "lucide-react";
 import { api, type GateRunInput } from "@shared/routes";
 import { useRunGate } from "@/hooks/use-gate";
 import { useToast } from "@/hooks/use-toast";
@@ -17,7 +17,8 @@ interface RunFormProps {
 export function RunForm({ onSessionStarted }: RunFormProps) {
   const { toast } = useToast();
   const runGate = useRunGate();
-  
+  const [showCredentials, setShowCredentials] = useState(false);
+
   const form = useForm<FormValues>({
     resolver: zodResolver(api.gate.run.input.omit({ sessionId: true })),
     defaultValues: {
@@ -25,20 +26,41 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
       appUrl: "",
       repoUrl: "",
       additionalInstructions: "",
+      testEmail: null,
+      testPassword: null,
+      needLogin: false,
     },
   });
+
+  // URL pre-fill from ?prefill= query param (for Re-run button on report page)
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const prefillUrl = params.get("prefill");
+    if (prefillUrl) {
+      form.setValue("appUrl", prefillUrl);
+      try {
+        const urlObj = new URL(prefillUrl);
+        form.setValue("projectName", urlObj.hostname.replace(/^www\./, "").split(".")[0]);
+      } catch {
+        // silently ignore bad URL
+      }
+    }
+  }, []);
+
+  const needLoginWatched = form.watch("needLogin");
 
   const onSubmit = async (data: FormValues) => {
     try {
       const sessionId = uuidv4();
-      
+
       await runGate.mutateAsync({
         ...data,
         sessionId,
+        testEmail: data.needLogin && data.testEmail ? data.testEmail : null,
+        testPassword: data.needLogin && data.testPassword ? data.testPassword : null,
       });
-      
+
       onSessionStarted(sessionId);
-      
     } catch (err) {
       toast({
         title: "Initialization Failed",
@@ -49,7 +71,7 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
   };
 
   return (
-    <motion.form 
+    <motion.form
       initial={{ opacity: 0, y: 20 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.6, ease: "easeOut" }}
@@ -57,7 +79,7 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
       className="glass-panel rounded-2xl p-6 sm:p-8 w-full max-w-xl mx-auto space-y-6 relative overflow-hidden"
     >
       <div className="absolute top-0 right-0 -mr-20 -mt-20 w-40 h-40 bg-primary/20 blur-[80px] rounded-full pointer-events-none" />
-      
+
       <div className="space-y-2">
         <h2 className="text-2xl font-display font-bold flex items-center gap-2">
           <Terminal className="w-6 h-6 text-primary" />
@@ -75,7 +97,7 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
             Project Name <span className="text-primary">*</span>
           </label>
           <div className="relative">
-            <input 
+            <input
               {...form.register("projectName")}
               data-testid="input-project-name"
               className="glass-input w-full rounded-xl py-3 px-4 pl-10"
@@ -94,7 +116,7 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
             Application URL <span className="text-primary">*</span>
           </label>
           <div className="relative">
-            <input 
+            <input
               {...form.register("appUrl")}
               data-testid="input-app-url"
               className="glass-input w-full rounded-xl py-3 px-4 pl-10"
@@ -113,7 +135,7 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
             GitHub Repo URL <span className="text-muted-foreground font-normal">(Optional)</span>
           </label>
           <div className="relative">
-            <input 
+            <input
               {...form.register("repoUrl")}
               data-testid="input-repo-url"
               className="glass-input w-full rounded-xl py-3 px-4 pl-10"
@@ -132,14 +154,108 @@ export function RunForm({ onSessionStarted }: RunFormProps) {
             Focus Areas <span className="text-muted-foreground font-normal">(Optional)</span>
           </label>
           <div className="relative">
-            <textarea 
+            <textarea
               {...form.register("additionalInstructions")}
               data-testid="input-additional-instructions"
-              className="glass-input w-full rounded-xl py-3 px-4 pl-10 min-h-[100px] resize-none"
-              placeholder="e.g. Focus on testing the authentication flow and checkout process..."
+              className="glass-input w-full rounded-xl py-3 px-4 pl-10 min-h-[80px] resize-none"
+              placeholder="e.g. Focus on the checkout process and payment flow..."
             />
             <Target className="w-4 h-4 text-muted-foreground absolute left-3.5 top-3.5" />
           </div>
+        </div>
+
+        {/* Credentials Accordion */}
+        <div className="rounded-xl border border-white/10 overflow-hidden">
+          <button
+            type="button"
+            data-testid="button-toggle-credentials"
+            onClick={() => setShowCredentials((s) => !s)}
+            className="w-full flex items-center justify-between px-4 py-3 text-sm font-medium text-white/70 hover:text-white hover:bg-white/5 transition-colors"
+          >
+            <span className="flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-primary/70" />
+              Test Credentials
+              <span className="text-xs text-muted-foreground font-normal">(if your app requires login)</span>
+            </span>
+            {showCredentials ? (
+              <ChevronUp className="w-4 h-4 text-muted-foreground" />
+            ) : (
+              <ChevronDown className="w-4 h-4 text-muted-foreground" />
+            )}
+          </button>
+
+          <AnimatePresence>
+            {showCredentials && (
+              <motion.div
+                initial={{ height: 0, opacity: 0 }}
+                animate={{ height: "auto", opacity: 1 }}
+                exit={{ height: 0, opacity: 0 }}
+                transition={{ duration: 0.25, ease: "easeInOut" }}
+                className="overflow-hidden"
+              >
+                <div className="px-4 pb-4 pt-1 space-y-3 border-t border-white/10 bg-white/[0.02]">
+                  <p className="text-xs text-muted-foreground">
+                    These credentials will be used by the test agent to log in on behalf of a user. They are sent only to TestSprite's testing infrastructure.
+                  </p>
+
+                  {/* Need Login toggle */}
+                  <label className="flex items-center gap-3 cursor-pointer group" data-testid="label-need-login">
+                    <div className="relative">
+                      <input
+                        type="checkbox"
+                        {...form.register("needLogin")}
+                        data-testid="checkbox-need-login"
+                        className="sr-only"
+                      />
+                      <div
+                        className={`w-10 h-5 rounded-full transition-colors ${needLoginWatched ? "bg-primary" : "bg-white/20"}`}
+                        onClick={() => form.setValue("needLogin", !needLoginWatched)}
+                      >
+                        <div className={`w-4 h-4 bg-white rounded-full shadow transition-transform mt-0.5 ml-0.5 ${needLoginWatched ? "translate-x-5" : "translate-x-0"}`} />
+                      </div>
+                    </div>
+                    <span className="text-sm text-white/80 group-hover:text-white flex items-center gap-1.5">
+                      <LogIn className="w-3.5 h-3.5 text-primary/70" />
+                      App requires login to access features
+                    </span>
+                  </label>
+
+                  {/* Email */}
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-white/60">Test Account Email</label>
+                    <div className="relative">
+                      <input
+                        {...form.register("testEmail")}
+                        data-testid="input-test-email"
+                        type="email"
+                        className="glass-input w-full rounded-lg py-2.5 px-4 pl-9 text-sm"
+                        placeholder="testuser@example.com"
+                      />
+                      <UserRound className="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-3" />
+                    </div>
+                    {form.formState.errors.testEmail && (
+                      <p className="text-xs text-destructive">{form.formState.errors.testEmail.message}</p>
+                    )}
+                  </div>
+
+                  {/* Password */}
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-white/60">Test Account Password</label>
+                    <div className="relative">
+                      <input
+                        {...form.register("testPassword")}
+                        data-testid="input-test-password"
+                        type="password"
+                        className="glass-input w-full rounded-lg py-2.5 px-4 pl-9 text-sm"
+                        placeholder="••••••••"
+                      />
+                      <LockKeyhole className="w-3.5 h-3.5 text-muted-foreground absolute left-3 top-3" />
+                    </div>
+                  </div>
+                </div>
+              </motion.div>
+            )}
+          </AnimatePresence>
         </div>
       </div>
 

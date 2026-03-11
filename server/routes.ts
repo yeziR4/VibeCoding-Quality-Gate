@@ -25,7 +25,7 @@ export async function registerRoutes(
   app.post(api.gate.run.path, async (req, res) => {
     try {
       const input = api.gate.run.input.parse(req.body);
-      const { sessionId, appUrl, repoUrl, projectName, additionalInstructions } = input;
+      const { sessionId, appUrl, repoUrl, projectName, additionalInstructions, testEmail, testPassword, needLogin } = input;
 
       await storage.createSession({
         id: sessionId,
@@ -38,7 +38,7 @@ export async function registerRoutes(
       io.to(sessionId).emit("status", { stage: "queued", message: "Added to queue" });
 
       // Run MCP runner asynchronously (fire and forget)
-      startMCPRunner(sessionId, { appUrl, repoUrl, projectName, additionalInstructions }, io).catch(console.error);
+      startMCPRunner(sessionId, { appUrl, repoUrl, projectName, additionalInstructions, testEmail: testEmail || null, testPassword: testPassword || null, needLogin: needLogin || false }, io).catch(console.error);
 
       res.status(202).json({
         sessionId,

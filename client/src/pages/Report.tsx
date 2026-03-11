@@ -1,6 +1,6 @@
 import { useParams, useLocation } from "wouter";
 import { motion } from "framer-motion";
-import { ArrowLeft, ExternalLink, Github, TerminalSquare, AlertCircle, FileText, Copy, Plus } from "lucide-react";
+import { ArrowLeft, ExternalLink, Github, TerminalSquare, AlertCircle, FileText, Copy, Plus, RotateCcw } from "lucide-react";
 import { useGateReport } from "@/hooks/use-gate";
 import { QualityScoreBadge } from "@/components/QualityScoreBadge";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
@@ -145,6 +145,15 @@ export default function Report() {
   const handleShare = () => {
     navigator.clipboard.writeText(window.location.href);
     toast({ title: "Report link copied! 🔗", description: "Share it with your team." });
+  };
+
+  const handleRerun = () => {
+    const appUrl = (report as any).appUrl;
+    if (appUrl) {
+      setLocation(`/?prefill=${encodeURIComponent(appUrl)}`);
+    } else {
+      setLocation("/");
+    }
   };
 
   return (
@@ -410,7 +419,7 @@ export default function Report() {
         )}
       </div>
 
-      {/* ── FIX 6 — Sticky share + new check buttons ── */}
+      {/* Sticky action buttons */}
       {isComplete && (
         <div className="fixed bottom-6 right-6 flex flex-col gap-2 z-50">
           <button
@@ -419,6 +428,13 @@ export default function Report() {
             className="flex items-center gap-2 px-4 py-3 bg-purple-600 hover:bg-purple-500 text-white font-semibold rounded-xl shadow-lg shadow-purple-900/50 transition-all active:scale-95"
           >
             <Copy className="w-4 h-4" /> Share Report
+          </button>
+          <button
+            data-testid="button-rerun"
+            onClick={handleRerun}
+            className="flex items-center justify-center gap-2 px-4 py-3 bg-purple-900/60 hover:bg-purple-800/70 text-purple-200 hover:text-white font-medium rounded-xl border border-purple-700/50 transition-all"
+          >
+            <RotateCcw className="w-4 h-4" /> Re-run
           </button>
           <button
             data-testid="button-new-check"

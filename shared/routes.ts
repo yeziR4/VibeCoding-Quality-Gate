@@ -25,6 +25,9 @@ export const api = {
         repoUrl: z.string().url().optional().or(z.literal('')),
         projectName: z.string().min(1),
         additionalInstructions: z.string().optional(),
+        testEmail: z.string().email().optional().nullable(),
+        testPassword: z.string().optional().nullable(),
+        needLogin: z.boolean().optional(),
       }),
       responses: {
         202: z.object({

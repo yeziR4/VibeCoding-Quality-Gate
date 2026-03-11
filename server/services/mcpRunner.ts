@@ -122,7 +122,7 @@ class MCPSession {
     });
   }
 
-  async run(projectPath: string, projectName: string, appUrl: string, additionalInstructions?: string | null) {
+  async run(projectPath: string, projectName: string, appUrl: string, additionalInstructions?: string | null, needLoginExplicit?: boolean, testEmail?: string | null, testPassword?: string | null) {
     return new Promise<void>(async (resolve, reject) => {
       try {
         await storage.updateSession(this.sessionId, { status: "running" });
@@ -144,8 +144,31 @@ class MCPSession {
         const proxyPort = await this.startReverseProxy(appUrl);
         const localEndpoint = `http://localhost:${proxyPort}/`;
 
+        // Change 3: Smart needLogin detection — check URL patterns even when not explicitly set
+        const detectNeedsLogin = (repoUrl?: string | null, appUrl2?: string, instr?: string | null) => {
+          const text = `${repoUrl || ""} ${appUrl2 || ""} ${instr || ""}`.toLowerCase();
+          return text.includes("login") || text.includes("auth") || text.includes("sign") ||
+                 text.includes("dashboard") || text.includes("account") || text.includes("signin");
+        };
+        const needLogin = needLoginExplicit || detectNeedsLogin(undefined, appUrl, additionalInstructions);
+        console.log(`[MCP] needLogin=${needLogin}, hasCredentials=${!!(testEmail && testPassword)}`);
+
+        // Change 2: Build fullInstruction with credentials baked in (most critical change)
+        let fullInstruction = additionalInstructions || "";
+        if (testEmail && testPassword) {
+          fullInstruction = `TEST CREDENTIALS (use these EXACT credentials for all login steps):
+- Email: ${testEmail}
+- Password: ${testPassword}
+- Login URL: ${appUrl}/login
+
+DO NOT use placeholder or example credentials. Use ONLY the credentials provided above.
+
+${fullInstruction}`.trim();
+          console.log(`[MCP] Credentials injected into additionalInstruction for ${testEmail}`);
+        }
+
         // Include all URL fields so TestSprite uses proxy URL in generated test code (not vite.config port)
-        const config = {
+        const config: Record<string, unknown> = {
           status: "commited",
           scope: "codebase",
           type: "frontend",
@@ -157,6 +180,14 @@ class MCPSession {
           serverMode: "production",
           testMode: "frontend",
         };
+        // Change 2: Add credentials to config.json when provided
+        if (testEmail && testPassword) {
+          config.testCredentials = {
+            email: testEmail,
+            password: testPassword,
+            loginUrl: `${appUrl}/login`,
+          };
+        }
         await fs.writeFile(path.join(testspriteDir, "config.json"), JSON.stringify(config, null, 2));
         console.log(`[MCP] Reverse proxy on port ${proxyPort} → ${appUrl}`);
         console.log(`[MCP] config.json written with appUrl: ${localEndpoint}`);
@@ -248,13 +279,13 @@ class MCPSession {
           }
         }
 
-        // STEP 4 — Generate test plans
+        // STEP 4 — Generate test plans (use dynamic needLogin)
         this.emitStatus("planning", "Creating test plans...", 50);
         if (hasTool("testsprite_generate_frontend_test_plan")) {
           try {
             const result = await this.callToolAndStore("testsprite_generate_frontend_test_plan", {
               projectPath,
-              needLogin: false,
+              needLogin,  // ← was hardcoded to false, now dynamic
             });
             await this.processNextActions(this.extractTextFromResult(result), projectPath);
           } catch (err: any) {
@@ -270,7 +301,7 @@ class MCPSession {
               projectName,
               projectPath,
               testIds: [],
-              additionalInstruction: additionalInstructions || "",
+              additionalInstruction: fullInstruction,  // ← includes credentials when provided
               serverMode: "production",
             });
             const text = this.extractTextFromResult(result);
@@ -849,7 +880,7 @@ class MCPSession {
 
 export async function startMCPRunner(
   sessionId: string,
-  data: { appUrl: string; repoUrl?: string | null; projectName: string; additionalInstructions?: string | null },
+  data: { appUrl: string; repoUrl?: string | null; projectName: string; additionalInstructions?: string | null; testEmail?: string | null; testPassword?: string | null; needLogin?: boolean },
   io: SocketIOServer
 ) {
   let projectPath = `/tmp/vibe-gate/${sessionId}`;
@@ -875,7 +906,7 @@ export async function startMCPRunner(
     }
 
     const session = new MCPSession(sessionId, apiKey, io);
-    await session.run(projectPath, data.projectName, data.appUrl, data.additionalInstructions);
+    await session.run(projectPath, data.projectName, data.appUrl, data.additionalInstructions, data.needLogin || false, data.testEmail || null, data.testPassword || null);
   } catch (error: any) {
     console.error("Runner failed:", error);
     await storage.updateSession(sessionId, {

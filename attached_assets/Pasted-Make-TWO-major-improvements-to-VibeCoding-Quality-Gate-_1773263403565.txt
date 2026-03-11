@@ -1,0 +1,392 @@
+Make TWO major improvements to VibeCoding Quality Gate:
+
+1. Add test credentials to the submission form so TestSprite can 
+   log into apps that require authentication
+2. Improve how TestSprite video recordings are displayed in the report
+
+═══════════════════════════════════════════════
+🔴 CHANGE 1 — ADD CREDENTIALS FIELDS TO THE SUBMISSION FORM
+═══════════════════════════════════════════════
+
+In client/src/pages/Home.jsx, add an optional "Login Credentials" 
+section to the submit form. This appears BELOW the "Focus Area" field:
+
+  {/* Credentials toggle */}
+  <div className="border-t border-gray-800 pt-4">
+    <button
+      type="button"
+      onClick={() => setShowCredentials(!showCredentials)}
+      className="flex items-center gap-2 text-sm text-gray-400 
+                 hover:text-purple-400 transition-colors"
+    >
+      <span>{showCredentials ? '▼' : '▶'}</span>
+      🔐 App requires login? Add test credentials (optional)
+    </button>
+    
+    {showCredentials && (
+      <div className="mt-3 space-y-3 p-4 bg-gray-900/60 
+                      rounded-xl border border-gray-700">
+        <p className="text-xs text-gray-500">
+          Provide a test account so TestSprite can access 
+          authenticated features. These are sent securely to 
+          TestSprite's cloud test runner only.
+        </p>
+        <div className="grid grid-cols-2 gap-3">
+          <div>
+            <label className="block text-xs text-gray-400 mb-1">
+              Test Email
+            </label>
+            <input
+              type="email"
+              value={testEmail}
+              onChange={e => setTestEmail(e.target.value)}
+              placeholder="testuser@example.com"
+              className="w-full px-3 py-2 bg-gray-800 border border-gray-700 
+                         rounded-lg text-sm text-gray-200 
+                         focus:border-purple-500 focus:outline-none"
+            />
+          </div>
+          <div>
+            <label className="block text-xs text-gray-400 mb-1">
+              Test Password
+            </label>
+            <input
+              type="password"
+              value={testPassword}
+              onChange={e => setTestPassword(e.target.value)}
+              placeholder="••••••••"
+              className="w-full px-3 py-2 bg-gray-800 border border-gray-700 
+                         rounded-lg text-sm text-gray-200 
+                         focus:border-purple-500 focus:outline-none"
+            />
+          </div>
+        </div>
+        <p className="text-xs text-amber-500/70">
+          ⚠️ Use a dedicated test account, not your personal credentials.
+        </p>
+      </div>
+    )}
+  </div>
+
+Add useState hooks:
+  const [showCredentials, setShowCredentials] = useState(false)
+  const [testEmail, setTestEmail] = useState('')
+  const [testPassword, setTestPassword] = useState('')
+
+Include in the POST body:
+  {
+    sessionId,
+    appUrl,
+    repoUrl,
+    projectName,
+    additionalInstructions,
+    testEmail: testEmail || null,
+    testPassword: testPassword || null,
+    needLogin: !!(testEmail && testPassword)
+  }
+
+═══════════════════════════════════════════════
+🔴 CHANGE 2 — PASS CREDENTIALS THROUGH BACKEND TO TESTSPRITE MCP
+═══════════════════════════════════════════════
+
+In server/routes/gate.js, extract from request body:
+  const { sessionId, appUrl, repoUrl, projectName, 
+          additionalInstructions, testEmail, testPassword, 
+          needLogin } = req.body
+
+Pass them to the MCPSession.run() call:
+  await mcpSession.run(projectPath, projectName, appUrl, 
+                       additionalInstructions, needLogin, 
+                       testEmail, testPassword)
+
+In server/services/mcpRunner.js, update the run() method signature:
+  async run(projectPath, projectName, appUrl, 
+            additionalInstructions, needLogin = false, 
+            testEmail = null, testPassword = null)
+
+CRITICAL CHANGE — When calling testsprite_generate_frontend_test_plan,
+use the needLogin parameter:
+  {
+    "projectPath": "...",
+    "needLogin": needLogin   // ← was hardcoded to false, now dynamic!
+  }
+
+CRITICAL CHANGE — In createTestSpriteConfig(), add credentials to
+config.json when provided:
+  const config = {
+    projectName,
+    appUrl: testTargetUrl,
+    serverUrl: testTargetUrl,
+    frontendUrl: testTargetUrl,
+    originalAppUrl: appUrl,
+    serverMode: "production",
+    testMode: "frontend",
+    // Add credentials when provided:
+    ...(testEmail && testPassword ? {
+      testCredentials: {
+        email: testEmail,
+        password: testPassword,
+        loginUrl: appUrl + '/login'
+      }
+    } : {})
+  }
+
+CRITICAL CHANGE — Build the additionalInstruction string with 
+credentials baked in:
+  let fullInstruction = additionalInstructions || ''
+  
+  if (testEmail && testPassword) {
+    fullInstruction = `
+TEST CREDENTIALS (use these EXACT credentials for all login steps):
+- Email: ${testEmail}
+- Password: ${testPassword}
+- Login URL: ${appUrl}/login
+
+DO NOT use placeholder or example credentials. 
+Use ONLY the credentials provided above.
+
+${fullInstruction}
+    `.trim()
+  }
+
+  // Then pass fullInstruction to testsprite_generate_code_and_execute:
+  {
+    projectName,
+    projectPath,
+    testIds: [],
+    additionalInstruction: fullInstruction,
+    serverMode: "production"
+  }
+
+═══════════════════════════════════════════════
+🔴 CHANGE 3 — SMART needLogin DETECTION
+═══════════════════════════════════════════════
+
+Even without credentials, detect if an app needs login by checking
+if the repo URL has certain patterns. Add this helper:
+
+  function detectNeedsLogin(repoUrl, appUrl, additionalInstructions) {
+    const text = `${repoUrl} ${appUrl} ${additionalInstructions}`.toLowerCase()
+    return text.includes('login') || 
+           text.includes('auth') || 
+           text.includes('sign') ||
+           text.includes('dashboard') ||
+           text.includes('account')
+  }
+
+If needLogin is not explicitly set but we detect auth patterns,
+set needLogin = true (so TestSprite generates auth-aware tests 
+even without credentials).
+
+═══════════════════════════════════════════════
+🎨 CHANGE 4 — VIDEO RECORDINGS UI IN REPORT PAGE
+═══════════════════════════════════════════════
+
+The TestSprite video links require TestSprite login to view directly.
+Build a great UI that handles this gracefully.
+
+In client/src/pages/Report.jsx, for each test case that has a 
+visualizationUrl, render this card BELOW the test row:
+
+Replace the simple "🎬 Watch" button with this richer component:
+
+  function TestRecordingCard({ url, testName, status }) {
+    const [copied, setCopied] = useState(false)
+    
+    const handleCopy = () => {
+      navigator.clipboard.writeText(url)
+      setCopied(true)
+      setTimeout(() => setCopied(false), 2000)
+    }
+    
+    return (
+      <div className={`mt-2 rounded-xl overflow-hidden border ${
+        status === 'passed' 
+          ? 'border-green-800/40 bg-green-950/10' 
+          : 'border-purple-800/40 bg-purple-950/10'
+      }`}>
+        {/* Mock video thumbnail */}
+        <div className="relative bg-gray-900 h-28 flex items-center 
+                        justify-center cursor-pointer group"
+             onClick={() => window.open(url, '_blank')}>
+          {/* Fake browser mockup */}
+          <div className="absolute inset-0 opacity-20"
+               style={{
+                 backgroundImage: `repeating-linear-gradient(
+                   0deg, transparent, transparent 24px, 
+                   rgba(139,92,246,0.1) 24px, rgba(139,92,246,0.1) 25px
+                 )`
+               }}
+          />
+          <div className="relative z-10 flex flex-col items-center gap-2">
+            <div className="w-14 h-14 rounded-full bg-purple-600/30 
+                            border-2 border-purple-400/60
+                            flex items-center justify-center
+                            group-hover:scale-110 transition-transform">
+              <svg className="w-6 h-6 text-purple-300 ml-1" 
+                   fill="currentColor" viewBox="0 0 24 24">
+                <path d="M8 5v14l11-7z"/>
+              </svg>
+            </div>
+            <span className="text-xs text-purple-300/80 font-medium">
+              Watch AI Test Recording
+            </span>
+          </div>
+          {/* Duration badge */}
+          <div className="absolute top-2 right-2 px-2 py-0.5 
+                          bg-black/60 rounded text-xs text-gray-300">
+            🎬 Live Recording
+          </div>
+        </div>
+        
+        {/* Action bar */}
+        <div className="flex items-center justify-between p-3 gap-2">
+          <span className="text-xs text-gray-400 truncate flex-1">
+            Requires TestSprite account to view
+          </span>
+          <div className="flex gap-2 flex-shrink-0">
+            <button
+              onClick={handleCopy}
+              className="px-3 py-1.5 text-xs bg-gray-700 hover:bg-gray-600
+                         text-gray-300 rounded-lg transition-colors"
+            >
+              {copied ? '✅ Copied!' : '📋 Copy URL'}
+            </button>
+            <a
+              href={url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="px-3 py-1.5 text-xs font-medium
+                         bg-purple-600 hover:bg-purple-500
+                         text-white rounded-lg transition-colors"
+            >
+              ▶ Open Recording
+            </a>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+Show the recording card inside each expanded test row.
+Only show it when the test has a visualizationUrl.
+
+═══════════════════════════════════════════════
+🎨 CHANGE 5 — ADD "HOW TO GET BETTER RESULTS" PANEL
+═══════════════════════════════════════════════
+
+In Report.jsx, when the score is low AND there are auth-related 
+failures, show a helpful improvement panel:
+
+  {session.score < 50 && session.total > 0 && (
+    <div className="mb-6 p-5 rounded-2xl border border-blue-700/40 
+                    bg-blue-950/20">
+      <h3 className="text-blue-300 font-semibold text-base mb-3 
+                     flex items-center gap-2">
+        💡 How To Get A Higher Score
+      </h3>
+      <div className="space-y-3">
+        
+        {/* If auth failures detected */}
+        {hasAuthFailures(session.testCases) && (
+          <div className="flex items-start gap-3">
+            <span className="text-2xl">🔐</span>
+            <div>
+              <p className="text-sm font-medium text-blue-200">
+                Provide test credentials
+              </p>
+              <p className="text-xs text-blue-300/60 mt-0.5">
+                {session.passed}/{session.total} tests passed because 
+                TestSprite couldn't log in. 
+                <a href="/" className="text-purple-400 ml-1 
+                                       hover:underline">
+                  Re-run with test credentials →
+                </a>
+              </p>
+            </div>
+          </div>
+        )}
+        
+        <div className="flex items-start gap-3">
+          <span className="text-2xl">🎯</span>
+          <div>
+            <p className="text-sm font-medium text-blue-200">
+              Add a Focus Area
+            </p>
+            <p className="text-xs text-blue-300/60 mt-0.5">
+              Tell TestSprite which features to prioritize: 
+              "Focus on the data import and cleaning flows"
+            </p>
+          </div>
+        </div>
+        
+        <div className="flex items-start gap-3">
+          <span className="text-2xl">🏷️</span>
+          <div>
+            <p className="text-sm font-medium text-blue-200">
+              Add data-testid attributes to your UI
+            </p>
+            <p className="text-xs text-blue-300/60 mt-0.5">
+              Elements like 
+              {'<button data-testid="submit-btn">'} 
+              help TestSprite find and interact with them reliably.
+            </p>
+          </div>
+        </div>
+      </div>
+      
+      {/* Re-run button */}
+      <a href={`/?prefill=${encodeURIComponent(session.appUrl)}`}
+         className="mt-4 w-full flex items-center justify-center gap-2
+                    py-2.5 rounded-xl bg-purple-600 hover:bg-purple-500
+                    text-white font-medium text-sm transition-colors">
+        🔄 Re-run With Better Settings
+      </a>
+    </div>
+  )}
+
+  function hasAuthFailures(testCases) {
+    if (!testCases?.length) return false
+    return testCases.some(t => 
+      t.assertions?.some(a => 
+        /login|sign.?in|auth|credential|invalid.*login/i.test(a)
+      )
+    )
+  }
+
+═══════════════════════════════════════════════
+🎨 CHANGE 6 — PRE-FILL FORM FROM URL PARAM
+═══════════════════════════════════════════════
+
+In Home.jsx, read URL params to pre-fill the form when coming 
+from the "Re-run With Better Settings" button:
+
+  import { useSearchParams } from 'react-router-dom'
+  
+  const [searchParams] = useSearchParams()
+  
+  useEffect(() => {
+    const prefillUrl = searchParams.get('prefill')
+    if (prefillUrl) {
+      setAppUrl(decodeURIComponent(prefillUrl))
+      setShowCredentials(true) // auto-expand credentials section
+    }
+  }, [])
+
+═══════════════════════════════════════════════
+✅ EXPECTED IMPROVEMENT AFTER THESE CHANGES:
+═══════════════════════════════════════════════
+
+BEFORE: 3/100 (1/30 passed) — no credentials, login fails
+AFTER:  With credentials provided:
+        ~70-85/100 expected — login works, all dashboard features testable
+
+The form now has:
+✅ App URL (required)
+✅ GitHub Repo URL (optional)  
+✅ Project Name
+✅ Focus Area
+✅ Test Credentials (optional, collapsible)
+✅ "Re-run" pre-fill from report page
+
+Apply all 6 changes now.
