@@ -5,6 +5,7 @@ import { storage } from "./storage";
 import { api } from "@shared/routes";
 import { z } from "zod";
 import { startMCPRunner } from "./services/mcpRunner";
+import { analyzeSite, generateCodeSummaryYaml, buildSmartInstruction } from "./services/siteAnalyzer";
 
 export async function registerRoutes(
   httpServer: Server,
@@ -62,6 +63,37 @@ export async function registerRoutes(
       return res.status(404).json({ message: "Session not found" });
     }
     res.json(session);
+  });
+
+  // Preview crawl endpoint — lets the form show detected app type before submission
+  app.get("/api/gate/analyze-preview", async (req, res) => {
+    const { url } = req.query as { url?: string };
+    if (!url) return res.status(400).json({ error: "url required" });
+
+    try {
+      const analysis = await analyzeSite(url);
+      const yamlOutput = generateCodeSummaryYaml(analysis);
+      const instruction = buildSmartInstruction(analysis);
+
+      res.json({
+        success: true,
+        appType: analysis.appType,
+        hasLogin: analysis.hasLogin,
+        hasChat: analysis.hasChat,
+        buttons: analysis.buttons,
+        inputs: analysis.inputs,
+        textareas: analysis.textareas,
+        headings: analysis.headings,
+        cards: analysis.cards,
+        routes: analysis.routes,
+        crawlMethod: analysis.crawlMethod,
+        crawlDurationMs: analysis.crawlDurationMs,
+        instruction,
+        yamlPreview: yamlOutput.substring(0, 800),
+      });
+    } catch (err: any) {
+      res.status(500).json({ error: err.message });
+    }
   });
 
   return httpServer;

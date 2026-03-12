@@ -1,0 +1,747 @@
+The current siteAnalyzer.js does NOT actually crawl anything — it's fake.
+It just returns placeholder data and shows a manual input field asking users 
+to describe their app. We need to REMOVE the manual description field entirely 
+and replace siteAnalyzer.js with a REAL headless browser crawler.
+
+Here is the complete plan. Implement ALL of it.
+
+════════════════════════════════════════════════════════════
+STEP 1: Install real crawler dependencies
+════════════════════════════════════════════════════════════
+
+Run in the terminal:
+  npm install playwright-core cheerio js-yaml
+
+Then check if playwright chromium is available:
+  npx playwright install chromium --with-deps
+
+If that fails (Replit disk limit), use this lighter alternative instead:
+  npm install puppeteer-core
+  
+And download only the chromium binary:
+  node -e "const {execSync}=require('child_process'); try { execSync('npx playwright install chromium', {stdio:'inherit'}); } catch(e) { console.log('playwright chromium install failed, trying puppeteer'); execSync('npm install puppeteer', {stdio:'inherit'}); }"
+
+════════════════════════════════════════════════════════════
+STEP 2: Completely rewrite server/services/siteAnalyzer.js
+════════════════════════════════════════════════════════════
+
+Replace the ENTIRE file with this implementation:
+
+───────────────────────────────────────────────────────────
+'use strict';
+
+const yaml = require('js-yaml');
+const cheerio = require('cheerio');
+
+// ─── App type detection keyword scoring ───────────────────
+const APP_TYPE_SIGNATURES = {
+  'resume-builder': {
+    keywords: ['resume', 'cv', 'template', 'download pdf', 'generate resume', 
+                'work experience', 'education', 'skills', 'portfolio', 'job'],
+    score: 0
+  },
+  'ecommerce': {
+    keywords: ['add to cart', 'checkout', 'buy now', 'price', 'product', 
+                'shop', 'cart', 'purchase', 'order', 'payment'],
+    score: 0
+  },
+  'todo-app': {
+    keywords: ['add task', 'todo', 'to-do', 'complete', 'mark done', 
+                'delete task', 'task list', 'checklist', 'productivity'],
+    score: 0
+  },
+  'ai-chat': {
+    keywords: ['send message', 'chat', 'ai assistant', 'ask me', 
+                'type your question', 'conversation', 'chatbot', 'gpt', 'claude'],
+    score: 0
+  },
+  'dashboard-analytics': {
+    keywords: ['dashboard', 'analytics', 'stats', 'metrics', 'charts', 
+                'reports', 'data', 'insights', 'kpi', 'overview'],
+    score: 0
+  },
+  'booking-scheduler': {
+    keywords: ['book', 'appointment', 'schedule', 'reservation', 'available',
+                'calendar', 'time slot', 'pick a date', 'confirm booking'],
+    score: 0
+  },
+  'social-app': {
+    keywords: ['follow', 'like', 'share', 'post', 'feed', 'profile', 
+                'comment', 'tweet', 'story', 'friends'],
+    score: 0
+  },
+  'blog-cms': {
+    keywords: ['read more', 'article', 'blog', 'post', 'category', 
+                'author', 'published', 'subscribe', 'newsletter', 'tags'],
+    score: 0
+  },
+  'saas-tool': {
+    keywords: ['sign up', 'get started', 'free trial', 'pricing', 'features',
+                'integrate', 'api', 'workflow', 'automate', 'dashboard'],
+    score: 0
+  },
+  'landing-page': {
+    keywords: ['hero', 'cta', 'call to action', 'learn more', 'contact us',
+                'about us', 'our services', 'testimonials', 'footer'],
+    score: 0
+  }
+};
+
+function detectAppType(textContent, buttons, inputs, title, url) {
+  const combined = [textContent, ...buttons, ...inputs, title, url]
+    .join(' ')
+    .toLowerCase();
+
+  const scores = {};
+  for (const [type, config] of Object.entries(APP_TYPE_SIGNATURES)) {
+    scores[type] = config.keywords.filter(k => combined.includes(k)).length;
+  }
+
+  const sorted = Object.entries(scores).sort((a, b) => b[1] - a[1]);
+  const winner = sorted[0];
+  
+  console.log('[ANALYZER] App type scores:', sorted.slice(0, 3).map(([t,s]) => `${t}:${s}`).join(', '));
+  
+  return winner[1] > 0 ? winner[0] : 'web-app';
+}
+
+// ─── Generate user flows from detected app type & elements ─
+function generateUserFlows(appType, analysis) {
+  const { buttons, inputs, textareas, links, routes } = analysis;
+  
+  const flows = {
+    'resume-builder': [
+      {
+        name: 'Select Template and Generate Resume',
+        description: 'Pick a resume template from the home page, fill in details via chat or form, generate and download',
+        steps: [
+          'Navigate to the home page',
+          `Look for template cards or options: ${buttons.slice(0, 4).join(', ') || 'template buttons'}`,
+          'Click on the first available template',
+          textareas.length > 0 ? `Fill in the textarea with realistic resume data: "Software Engineer with 5 years experience in React and Node.js"` : 'Fill in any visible input fields with realistic data',
+          buttons.find(b => /generate|create|build|submit/i.test(b)) ? `Click the "${buttons.find(b => /generate|create|build|submit/i.test(b))}" button` : 'Submit the form',
+          'Verify the resume preview appears or changes',
+          buttons.find(b => /download|pdf|export/i.test(b)) ? `Click "${buttons.find(b => /download|pdf|export/i.test(b))}" to verify download works` : 'Verify the output is visible'
+        ]
+      }
+    ],
+    'ecommerce': [
+      {
+        name: 'Browse and Add to Cart',
+        description: 'Find a product, view details, add to cart',
+        steps: [
+          'Navigate to the main product listing page',
+          'Click on a product to view its details',
+          'Click "Add to Cart" or equivalent button',
+          'Verify the cart count updates',
+          'Navigate to the cart page',
+          'Verify the item appears in cart'
+        ]
+      }
+    ],
+    'todo-app': [
+      {
+        name: 'Add Complete and Delete Tasks',
+        description: 'Full task lifecycle test',
+        steps: [
+          'Navigate to the main task list',
+          'Type "Buy groceries" in the task input field',
+          'Click Add or press Enter to create the task',
+          'Verify the new task appears in the list',
+          'Click the checkbox or complete button on the task',
+          'Verify the task is marked as done',
+          'Delete the task and verify it is removed'
+        ]
+      }
+    ],
+    'ai-chat': [
+      {
+        name: 'Send Message and Receive Response',
+        description: 'Test the AI chat interaction',
+        steps: [
+          'Navigate to the chat interface',
+          'Find the message input textarea or text field',
+          'Type "Hello, what can you help me with?"',
+          'Click Send or press Enter',
+          'Wait for and verify a response appears',
+          'Send a follow-up message to test conversation context'
+        ]
+      }
+    ],
+    'dashboard-analytics': [
+      {
+        name: 'View Dashboard and Navigate Sections',
+        description: 'Check that all dashboard panels load correctly',
+        steps: [
+          'Navigate to the main dashboard',
+          'Verify charts and stats panels are visible',
+          'Click through each main navigation section',
+          'Verify data loads in each section without errors'
+        ]
+      }
+    ],
+    'booking-scheduler': [
+      {
+        name: 'Book an Appointment',
+        description: 'Complete a booking flow',
+        steps: [
+          'Navigate to the booking page',
+          'Select an available date from the calendar',
+          'Choose an available time slot',
+          'Fill in any required contact details',
+          'Click confirm or book button',
+          'Verify booking confirmation appears'
+        ]
+      }
+    ],
+    'web-app': [
+      {
+        name: 'Core Functionality Test',
+        description: 'Test the main app functionality',
+        steps: [
+          'Load the main page and verify it renders',
+          buttons.length > 0 ? `Click the primary button: "${buttons[0]}"` : 'Interact with the primary UI element',
+          inputs.length > 0 ? `Fill in the input field: "${inputs[0]}" with test data` : 'Interact with the form if present',
+          'Verify the response or state change occurs',
+          'Navigate to at least one sub-page if available',
+          'Check for any error messages or broken elements'
+        ]
+      }
+    ]
+  };
+
+  return flows[appType] || flows['web-app'];
+}
+
+// ─── Core crawl function — tries fetch first, falls back to puppeteer ──
+async function crawlWithFetch(url) {
+  const fetch = (await import('node-fetch')).default;
+  
+  const response = await fetch(url, {
+    timeout: 15000,
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (compatible; VibeCrawler/1.0)',
+      'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8'
+    }
+  });
+  
+  if (!response.ok) throw new Error(`HTTP ${response.status}`);
+  const html = await response.text();
+  return html;
+}
+
+async function crawlWithPuppeteer(url) {
+  let browser = null;
+  
+  // Try playwright first (usually available in Node 22 environments)
+  try {
+    const { chromium } = require('playwright-core');
+    browser = await chromium.launch({ 
+      headless: true,
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+    });
+    const page = await browser.newPage();
+    await page.goto(url, { waitUntil: 'networkidle', timeout: 30000 });
+    await page.waitForTimeout(2000); // let JS render
+    const html = await page.content();
+    await browser.close();
+    return html;
+  } catch (playwrightErr) {
+    if (browser) { try { await browser.close(); } catch(e){} }
+    console.log('[ANALYZER] Playwright failed, trying puppeteer:', playwrightErr.message);
+  }
+
+  // Fallback to puppeteer
+  try {
+    const puppeteer = require('puppeteer');
+    browser = await puppeteer.launch({
+      headless: 'new',
+      args: ['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+             '--disable-gpu', '--single-process']
+    });
+    const page = await browser.newPage();
+    await page.goto(url, { waitUntil: 'networkidle2', timeout: 30000 });
+    await new Promise(r => setTimeout(r, 2000));
+    const html = await page.content();
+    await browser.close();
+    return html;
+  } catch (puppeteerErr) {
+    if (browser) { try { await browser.close(); } catch(e){} }
+    throw new Error(`Both playwright and puppeteer failed: ${puppeteerErr.message}`);
+  }
+}
+
+async function crawlUrl(url) {
+  try {
+    console.log('[ANALYZER] Fetching (static):', url);
+    const html = await crawlWithFetch(url);
+    const $ = cheerio.load(html);
+    const bodyText = $('body').text().replace(/\s+/g, ' ').trim();
+    
+    // If body text is very sparse (< 300 chars), it's a JS-rendered app
+    if (bodyText.length < 300) {
+      console.log('[ANALYZER] Sparse HTML detected (' + bodyText.length + ' chars), switching to headless browser');
+      const renderedHtml = await crawlWithPuppeteer(url);
+      return { html: renderedHtml, method: 'headless' };
+    }
+    
+    return { html, method: 'static' };
+  } catch (err) {
+    console.log('[ANALYZER] Static fetch failed:', err.message, '— trying headless');
+    const renderedHtml = await crawlWithPuppeteer(url);
+    return { html: renderedHtml, method: 'headless' };
+  }
+}
+
+function extractElements($) {
+  const buttons = [];
+  const inputs = [];
+  const textareas = [];
+  const links = [];
+  const headings = [];
+  const placeholders = [];
+
+  // Buttons — text content and aria-labels
+  $('button, [role="button"], input[type="submit"], input[type="button"], a.btn, a.button').each((_, el) => {
+    const text = ($(el).text() || $(el).attr('value') || $(el).attr('aria-label') || '').trim();
+    if (text && text.length > 0 && text.length < 60 && !buttons.includes(text)) {
+      buttons.push(text);
+    }
+  });
+
+  // Inputs
+  $('input:not([type="hidden"]):not([type="submit"]):not([type="button"])').each((_, el) => {
+    const placeholder = $(el).attr('placeholder') || '';
+    const label = $(el).attr('aria-label') || $(el).attr('name') || $(el).attr('id') || '';
+    const combined = (placeholder || label).trim();
+    if (combined && combined.length < 80) {
+      inputs.push(combined);
+      if (placeholder) placeholders.push(placeholder);
+    }
+  });
+
+  // Textareas
+  $('textarea').each((_, el) => {
+    const placeholder = $(el).attr('placeholder') || $(el).attr('aria-label') || '';
+    if (placeholder) textareas.push(placeholder.trim());
+  });
+
+  // Navigation links (not just footer noise)
+  $('nav a, header a, [role="navigation"] a').each((_, el) => {
+    const text = $(el).text().trim();
+    const href = $(el).attr('href') || '';
+    if (text && text.length > 0 && text.length < 40) {
+      links.push({ text, href });
+    }
+  });
+
+  // Headings
+  $('h1, h2, h3').each((_, el) => {
+    const text = $(el).text().trim();
+    if (text && text.length > 0 && text.length < 100) {
+      headings.push(text);
+    }
+  });
+
+  // Cards / template items (common pattern for resume builders etc)
+  const cards = [];
+  $('[class*="card"], [class*="template"], [class*="item"], [class*="tile"]').each((_, el) => {
+    const text = ($(el).find('h2, h3, h4, p, span').first().text() || '').trim();
+    if (text && text.length > 0 && text.length < 60 && !cards.includes(text)) {
+      cards.push(text);
+    }
+  });
+
+  return { buttons, inputs, textareas, links, headings, cards, placeholders };
+}
+
+function extractRoutes(html, baseUrl) {
+  const $ = cheerio.load(html);
+  const routes = new Set(['/']);
+  const baseOrigin = new URL(baseUrl).origin;
+
+  $('a[href]').each((_, el) => {
+    const href = $(el).attr('href') || '';
+    if (href.startsWith('/') && href.length > 1 && !href.includes('#')) {
+      routes.add(href);
+    } else if (href.startsWith(baseOrigin)) {
+      routes.add(href.replace(baseOrigin, '') || '/');
+    }
+  });
+
+  return Array.from(routes).slice(0, 10);
+}
+
+// ─── Main exported function ────────────────────────────────
+async function analyzeSite(appUrl) {
+  console.log('[ANALYZER] Starting real site analysis for:', appUrl);
+  const startTime = Date.now();
+
+  let primaryHtml = '';
+  let subRouteHtml = '';
+  let crawlMethod = 'unknown';
+
+  // Phase 1: Crawl primary URL
+  try {
+    const result = await crawlUrl(appUrl);
+    primaryHtml = result.html;
+    crawlMethod = result.method;
+    console.log(`[ANALYZER] Primary crawl complete via ${crawlMethod} (${primaryHtml.length} bytes)`);
+  } catch (err) {
+    console.error('[ANALYZER] Primary crawl failed:', err.message);
+    // Return minimal analysis if crawl fails completely
+    return buildMinimalAnalysis(appUrl);
+  }
+
+  // Parse primary page
+  const $primary = cheerio.load(primaryHtml);
+  const title = $primary('title').text().trim() || $primary('h1').first().text().trim() || 'Web Application';
+  const metaDesc = $primary('meta[name="description"]').attr('content') || 
+                   $primary('meta[property="og:description"]').attr('content') || '';
+  
+  const primaryElements = extractElements($primary);
+  const primaryRoutes = extractRoutes(primaryHtml, appUrl);
+  const primaryText = $primary('body').text().replace(/\s+/g, ' ').trim().substring(0, 2000);
+
+  // Phase 2: Crawl the first meaningful sub-route (to discover nested UI)
+  const subRoutes = primaryRoutes.filter(r => r !== '/' && !r.includes('privacy') && !r.includes('terms'));
+  if (subRoutes.length > 0) {
+    try {
+      const subUrl = new URL(subRoutes[0], appUrl).href;
+      console.log('[ANALYZER] Crawling sub-route:', subUrl);
+      const subResult = await crawlUrl(subUrl);
+      subRouteHtml = subResult.html;
+    } catch (err) {
+      console.log('[ANALYZER] Sub-route crawl failed (non-fatal):', err.message);
+    }
+  }
+
+  // Parse sub-route
+  const subElements = { buttons: [], inputs: [], textareas: [], links: [], headings: [], cards: [], placeholders: [] };
+  if (subRouteHtml) {
+    const $sub = cheerio.load(subRouteHtml);
+    const extracted = extractElements($sub);
+    Object.assign(subElements, extracted);
+    console.log('[ANALYZER] Sub-route elements:', {
+      buttons: extracted.buttons.length,
+      inputs: extracted.inputs.length,
+      textareas: extracted.textareas.length
+    });
+  }
+
+  // Merge elements from both pages (deduplicate)
+  const allButtons = [...new Set([...primaryElements.buttons, ...subElements.buttons])].slice(0, 15);
+  const allInputs = [...new Set([...primaryElements.inputs, ...subElements.inputs])].slice(0, 10);
+  const allTextareas = [...new Set([...primaryElements.textareas, ...subElements.textareas])].slice(0, 5);
+  const allHeadings = [...new Set([...primaryElements.headings, ...subElements.headings])].slice(0, 10);
+  const allCards = [...new Set([...primaryElements.cards, ...subElements.cards])].slice(0, 8);
+
+  // Detect login requirement from actual page content
+  const loginKeywords = ['sign in', 'log in', 'login', 'email', 'password', 'sign up'];
+  const loginButtonExists = allButtons.some(b => loginKeywords.some(k => b.toLowerCase().includes(k)));
+  const loginInputExists = allInputs.some(i => i.toLowerCase().includes('password') || i.toLowerCase().includes('email'));
+  const hasLogin = loginButtonExists && loginInputExists;
+
+  // Detect app type
+  const allText = [primaryText, title, metaDesc, ...allButtons, ...allInputs, ...allTextareas].join(' ');
+  const appType = detectAppType(allText, allButtons, allInputs, title, appUrl);
+  
+  console.log(`[ANALYZER] Detected app type: ${appType} | Login required: ${hasLogin}`);
+  console.log(`[ANALYZER] Found: ${allButtons.length} buttons, ${allInputs.length} inputs, ${allTextareas.length} textareas, ${allHeadings.length} headings, ${allCards.length} cards`);
+
+  const analysis = {
+    appUrl,
+    title,
+    description: metaDesc,
+    appType,
+    hasLogin,
+    hasChat: allTextareas.length > 0 || allButtons.some(b => /send|chat|message/i.test(b)),
+    hasForms: allInputs.length > 0 || allTextareas.length > 0,
+    buttons: allButtons,
+    inputs: allInputs,
+    textareas: allTextareas,
+    headings: allHeadings,
+    cards: allCards,
+    routes: primaryRoutes,
+    crawlMethod,
+    crawlDurationMs: Date.now() - startTime
+  };
+
+  // Generate user flows
+  analysis.userFlows = generateUserFlows(appType, analysis);
+
+  console.log(`[ANALYZER] Analysis complete in ${analysis.crawlDurationMs}ms`);
+  return analysis;
+}
+
+function buildMinimalAnalysis(appUrl) {
+  return {
+    appUrl,
+    title: 'Web Application',
+    description: '',
+    appType: 'web-app',
+    hasLogin: false,
+    hasChat: false,
+    hasForms: false,
+    buttons: [],
+    inputs: [],
+    textareas: [],
+    headings: [],
+    cards: [],
+    routes: ['/'],
+    userFlows: generateUserFlows('web-app', { buttons: [], inputs: [], textareas: [], links: [], routes: ['/'] }),
+    crawlMethod: 'failed',
+    crawlDurationMs: 0
+  };
+}
+
+// ─── YAML generator — uses js-yaml, NEVER template literals ─
+function generateCodeSummaryYaml(analysis) {
+  const obj = {
+    project: {
+      name: analysis.title || 'Web Application',
+      type: analysis.appType || 'web-app',
+      description: analysis.description || `A ${analysis.appType || 'web'} application`,
+      detectedVia: analysis.crawlMethod || 'unknown',
+      url: analysis.appUrl
+    },
+    application: {
+      primaryUrl: analysis.appUrl,
+      hasAuthentication: analysis.hasLogin,
+      hasChat: analysis.hasChat,
+      hasForms: analysis.hasForms,
+      framework: 'Unknown (detected via crawl)'
+    },
+    detectedElements: {
+      buttons: analysis.buttons.slice(0, 10),
+      inputFields: analysis.inputs.slice(0, 8),
+      textareas: analysis.textareas.slice(0, 4),
+      pageHeadings: analysis.headings.slice(0, 6),
+      templateCards: analysis.cards.slice(0, 6)
+    },
+    routes: analysis.routes.map(r => ({
+      path: String(r),
+      detected: true
+    })),
+    userFlows: analysis.userFlows.map(flow => ({
+      name: String(flow.name),
+      description: String(flow.description),
+      steps: flow.steps.map(s => String(s))
+    })),
+    testingGuidance: {
+      requiresLogin: analysis.hasLogin,
+      loginNote: analysis.hasLogin
+        ? 'Login is required — provide test credentials in the form'
+        : 'No login required — do NOT navigate to login pages',
+      primaryFlow: analysis.userFlows[0]?.name || 'Core functionality test',
+      criticalElements: [
+        ...(analysis.buttons.slice(0, 3).map(b => `Button: "${b}"`)),
+        ...(analysis.textareas.slice(0, 2).map(t => `Textarea: "${t}"`)),
+        ...(analysis.inputs.slice(0, 2).map(i => `Input: "${i}"`))
+      ].filter(Boolean)
+    }
+  };
+
+  return yaml.dump(obj, {
+    indent: 2,
+    lineWidth: 120,
+    noRefs: true,
+    quotingType: '"'
+  });
+}
+
+function generateRequirementsMd(analysis) {
+  const flows = analysis.userFlows.map((flow, i) =>
+    `### Flow ${i + 1}: ${flow.name}\n${flow.description}\n\n` +
+    flow.steps.map((s, j) => `${j + 1}. ${s}`).join('\n')
+  ).join('\n\n');
+
+  return `# Product Requirements: ${analysis.title}
+
+## App Overview
+- **Type**: ${analysis.appType}
+- **URL**: ${analysis.appUrl}
+- **Requires Login**: ${analysis.hasLogin ? 'YES' : 'NO'}
+- **Has Chat/AI Interface**: ${analysis.hasChat ? 'YES' : 'NO'}
+
+## Detected UI Elements
+- **Buttons**: ${analysis.buttons.slice(0, 8).map(b => `"${b}"`).join(', ') || 'none detected'}
+- **Inputs**: ${analysis.inputs.slice(0, 6).map(i => `"${i}"`).join(', ') || 'none detected'}
+- **Textareas**: ${analysis.textareas.map(t => `"${t}"`).join(', ') || 'none detected'}
+- **Templates/Cards**: ${analysis.cards.slice(0, 6).map(c => `"${c}"`).join(', ') || 'none detected'}
+
+## Available Routes
+${analysis.routes.map(r => `- \`${r}\``).join('\n')}
+
+## User Flows
+${flows}
+
+## Critical Testing Notes
+${analysis.hasLogin ? '- ⚠️ LOGIN REQUIRED: The app requires authentication. Use provided test credentials.' : '- ✅ PUBLIC APP: Do NOT try to log in — there is no authentication required.'}
+${analysis.hasChat ? '- 💬 AI CHAT DETECTED: Fill the chat textarea with realistic test input and verify AI response appears.' : ''}
+${analysis.cards.length > 0 ? `- 🃏 TEMPLATE/CARD SELECTION: Detected ${analysis.cards.length} cards/templates — click on them to navigate to the next step.` : ''}
+`;
+}
+
+function buildSmartInstruction(analysis) {
+  const parts = [];
+
+  parts.push(`APP TYPE: ${analysis.appType.toUpperCase().replace(/-/g, ' ')}.`);
+  
+  if (!analysis.hasLogin) {
+    parts.push('DO NOT try to log in — this is a public app with no authentication.');
+  } else {
+    parts.push('LOGIN IS REQUIRED — use the provided test credentials to authenticate first.');
+  }
+
+  if (analysis.cards.length > 0) {
+    parts.push(`Detected ${analysis.cards.length} template/option cards: ${analysis.cards.slice(0,4).map(c=>`"${c}"`).join(', ')}. Click one of them to start the main flow.`);
+  }
+
+  if (analysis.textareas.length > 0) {
+    parts.push(`Found a textarea: "${analysis.textareas[0]}". Fill it with realistic, detailed content appropriate for a ${analysis.appType} — do not leave it empty or use placeholder text like "test".`);
+  }
+
+  const primaryActionButton = analysis.buttons.find(b =>
+    /generate|create|build|submit|send|book|buy|add|start|get started/i.test(b)
+  );
+  if (primaryActionButton) {
+    parts.push(`The primary action button is "${primaryActionButton}" — click it after filling inputs to trigger the core functionality.`);
+  }
+
+  if (analysis.userFlows[0]?.steps) {
+    parts.push(`PRIMARY FLOW: ${analysis.userFlows[0].steps.slice(0,4).join(' → ')}`);
+  }
+
+  parts.push('Focus on testing the REAL functionality, not just page load. Verify that state changes happen after interactions.');
+
+  return parts.join(' ');
+}
+
+module.exports = { analyzeSite, generateCodeSummaryYaml, generateRequirementsMd, buildSmartInstruction };
+───────────────────────────────────────────────────────────
+
+════════════════════════════════════════════════════════════
+STEP 3: Update server/services/mcpRunner.js
+════════════════════════════════════════════════════════════
+
+In mcpRunner.js, find the section where analyzeSite() is called. Replace it with:
+
+───────────────────────────────────────────────────────────
+// Real pre-flight crawl — NO user input needed
+this.emitProgress(5, 'analyzing_site', '🔍 Crawling your app to understand its structure...');
+
+let siteAnalysis;
+try {
+  siteAnalysis = await analyzeSite(this.appUrl);
+  console.log('[MCP] Site analysis complete:', {
+    appType: siteAnalysis.appType,
+    hasLogin: siteAnalysis.hasLogin,
+    buttons: siteAnalysis.buttons.length,
+    inputs: siteAnalysis.inputs.length,
+    textareas: siteAnalysis.textareas.length,
+    routes: siteAnalysis.routes.length,
+    crawlMethod: siteAnalysis.crawlMethod
+  });
+  this.emitProgress(12, 'site_analyzed', 
+    `✅ Identified: ${siteAnalysis.appType.replace(/-/g, ' ')} | ` +
+    `${siteAnalysis.buttons.length} buttons | ${siteAnalysis.inputs.length} inputs | ` +
+    `Login: ${siteAnalysis.hasLogin ? 'required' : 'not needed'}`
+  );
+} catch (err) {
+  console.error('[MCP] Site analysis failed (using defaults):', err.message);
+  siteAnalysis = buildMinimalAnalysis(this.appUrl);
+  this.emitProgress(12, 'site_analyzed', '⚠️ App crawl had issues — using basic config');
+}
+
+// Write smart config files for TestSprite
+const codeSummaryYaml = generateCodeSummaryYaml(siteAnalysis);
+const requirementsMd = generateRequirementsMd(siteAnalysis);
+const smartInstruction = buildSmartInstruction(siteAnalysis);
+
+fs.writeFileSync(path.join(projectPath, 'code_summary.yaml'), codeSummaryYaml);
+fs.writeFileSync(path.join(projectPath, 'requirements.md'), requirementsMd);
+
+console.log('[MCP] Smart instruction built:', smartInstruction.substring(0, 200));
+───────────────────────────────────────────────────────────
+
+Pass smartInstruction as the additionalInstruction for all TestSprite tool calls.
+Also store siteAnalysis.appType in the session so the frontend can display it.
+
+════════════════════════════════════════════════════════════
+STEP 4: Remove the manual description field from the frontend
+════════════════════════════════════════════════════════════
+
+FILE: client/src/pages/Home.jsx (or SubmitForm.jsx)
+
+REMOVE: The entire "Describe Your App" textarea / input field with 
+the placeholder examples like:
+  "• Click a template card → fill the chat → click Generate Resume"
+  "• It's a todo app — add tasks, mark complete, delete them"
+This field is deleted — the system auto-discovers everything.
+
+REMOVE: The showCredentials toggle or any manual description state.
+
+REPLACE the form with just 3 fields:
+1. App URL (required) — "https://your-app.com"
+2. GitHub Repo URL (optional) — "https://github.com/you/repo"
+3. Focus Area (optional dropdown) — options: "Full app", "Authentication", 
+   "Core features", "UI/UX", "Performance", "Security"
+
+ADD: A "How It Works" section below the form showing:
+  Step 1: 🔍 Crawl — "We visit your URL and extract every button, input, and route"
+  Step 2: 🧠 Classify — "AI identifies your app type: resume builder, e-commerce, chat, etc."
+  Step 3: 🎯 Configure — "TestSprite gets a precise test plan matched to your app"
+  Step 4: ✅ Test — "Real automated tests run against your actual UI"
+
+ADD: After submission, show the detected app type badge in the progress tracker:
+  "🧠 Detected: Resume Builder | 12 buttons | 3 inputs | No login needed"
+
+════════════════════════════════════════════════════════════
+STEP 5: Verify with a test crawl
+════════════════════════════════════════════════════════════
+
+Add this test endpoint to server/routes/gate.js:
+
+───────────────────────────────────────────────────────────
+router.get('/api/gate/analyze-preview', async (req, res) => {
+  const { url } = req.query;
+  if (!url) return res.status(400).json({ error: 'url required' });
+  
+  try {
+    const { analyzeSite, generateCodeSummaryYaml, buildSmartInstruction } = 
+      require('../services/siteAnalyzer');
+    
+    const analysis = await analyzeSite(url);
+    const yamlOutput = generateCodeSummaryYaml(analysis);
+    const instruction = buildSmartInstruction(analysis);
+    
+    res.json({
+      success: true,
+      appType: analysis.appType,
+      hasLogin: analysis.hasLogin,
+      buttons: analysis.buttons,
+      inputs: analysis.inputs,
+      textareas: analysis.textareas,
+      routes: analysis.routes,
+      crawlMethod: analysis.crawlMethod,
+      instruction,
+      yamlPreview: yamlOutput.substring(0, 500)
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+───────────────────────────────────────────────────────────
+
+To test after restart:
+  curl "http://localhost:5000/api/gate/analyze-preview?url=https://skillsheett.netlify.app"
+  
+Expected response should show:
+  appType: "resume-builder"
+  buttons: ["Coral", "Modern", "Serif", "Modern Writer", "Generate Resume", "Download as PDF"]
+  textareas: ["Tell me about your work, skills, and education..."]
+  hasLogin: false
+  crawlMethod: "headless"
+
+If that response looks correct, the full test run will generate accurate TestSprite tests.

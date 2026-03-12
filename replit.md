@@ -10,16 +10,26 @@ Full-stack web app that accepts a vibe-coded app URL + optional GitHub repo, run
 
 ## Key Files
 - `server/services/mcpRunner.ts` — Core TestSprite MCP integration, orchestrates the full pipeline
+- `server/services/siteAnalyzer.ts` — Pre-flight crawl: puppeteer/cheerio detection of app type, buttons, inputs, routes
 - `server/services/scoreCalculator.ts` — Parses test results/markdown to calculate quality score
 - `server/services/repoManager.ts` — Git repo cloning for optional repo analysis
-- `server/routes.ts` — API endpoints
+- `server/routes.ts` — API endpoints (includes `/api/gate/analyze-preview` for real-time crawl preview)
 - `server/storage.ts` — Database storage interface (PostgreSQL)
 - `shared/schema.ts` — Drizzle schema + Zod types
 - `shared/routes.ts` — Shared API route definitions
 - `client/src/pages/Home.tsx` — Landing page with submission form
 - `client/src/pages/Report.tsx` — Report display page
-- `client/src/components/ProgressTracker.tsx` — Real-time progress via Socket.IO
+- `client/src/components/RunForm.tsx` — Form: Project Name, App URL, Repo URL, Focus Area dropdown, Credentials accordion, "How It Works" section
+- `client/src/components/ProgressTracker.tsx` — Real-time progress via Socket.IO (includes "Analyzing App" stage)
 - `client/src/components/QualityScoreBadge.tsx` — Animated score display
+
+## Pre-Flight Site Intelligence (siteAnalyzer.ts)
+1. First tries a plain `fetch` (fast, works for SSR/static sites)
+2. Falls back to headless Puppeteer if fetch returns < 300 chars of body text
+3. Crawls first sub-route found in nav for richer element detection
+4. Detects: appType, hasLogin, hasChat, buttons, inputs, textareas, headings, cards, routes
+5. Generates: `code_summary.yaml` (for TestSprite), `requirements.md`, and `buildSmartInstruction`
+6. Exposed as `GET /api/gate/analyze-preview?url=<url>` for front-end preview usage
 
 ## TestSprite MCP Integration Flow
 1. Pre-create config (status: "commited", localEndpoint, scope, type)

@@ -128,22 +128,30 @@ class MCPSession {
       try {
         await storage.updateSession(this.sessionId, { status: "running" });
 
-        // ── STEP 0: Pre-flight site analysis ──────────────────────────────
-        this.emitStatus("analyzing_site", "🔍 Analyzing your app structure...", 5);
-        const siteAnalysis = await analyzeSite(appUrl, additionalInstructions || "");
-        console.log("[MCP] Site analysis:", JSON.stringify({
-          title: siteAnalysis.title,
-          appType: siteAnalysis.appType,
-          hasLogin: siteAnalysis.hasLogin,
-          hasChat: siteAnalysis.hasChat,
-          buttons: siteAnalysis.elements.filter(e => e.type === "button").map(e => e.text),
-          routes: siteAnalysis.routes.map(r => r.path),
-        }, null, 2));
-        this.emitStatus(
-          "site_analyzed",
-          `✅ Detected: ${siteAnalysis.appType} | ${siteAnalysis.hasLogin ? "🔐 Auth required" : "🌐 Public app"} | ${siteAnalysis.routes.length} routes found`,
-          12
-        );
+        // ── STEP 0: Pre-flight site analysis (real headless crawl) ────────
+        this.emitStatus("analyzing_site", "🔍 Crawling your app to understand its structure...", 5);
+        let siteAnalysis;
+        try {
+          siteAnalysis = await analyzeSite(appUrl);
+          console.log("[MCP] Site analysis complete:", JSON.stringify({
+            appType: siteAnalysis.appType,
+            hasLogin: siteAnalysis.hasLogin,
+            buttons: siteAnalysis.buttons.length,
+            inputs: siteAnalysis.inputs.length,
+            textareas: siteAnalysis.textareas.length,
+            routes: siteAnalysis.routes.length,
+            crawlMethod: siteAnalysis.crawlMethod,
+          }, null, 2));
+          this.emitStatus(
+            "site_analyzed",
+            `✅ Identified: ${siteAnalysis.appType.replace(/-/g, " ")} | ${siteAnalysis.buttons.length} buttons | ${siteAnalysis.inputs.length} inputs | Login: ${siteAnalysis.hasLogin ? "required" : "not needed"}`,
+            12
+          );
+        } catch (analyzeErr: any) {
+          console.error("[MCP] Site analysis failed (using defaults):", analyzeErr.message);
+          siteAnalysis = { appUrl, title: "Web Application", description: "", appType: "web-app", hasLogin: false, hasChat: false, hasForms: false, buttons: [], inputs: [], textareas: [], headings: [], cards: [], routes: ["/"], userFlows: [], crawlMethod: "failed", crawlDurationMs: 0 };
+          this.emitStatus("site_analyzed", "⚠️ App crawl had issues — using basic config", 12);
+        }
 
         const fakeBinDir = "/tmp/fake-bin";
         await fs.mkdir(fakeBinDir, { recursive: true });
@@ -191,19 +199,19 @@ class MCPSession {
         console.log(`[MCP] Reverse proxy on port ${proxyPort} → ${appUrl}`);
         console.log(`[MCP] config.json written with appUrl: ${localEndpoint}`);
 
-        // ── SMART config files using siteAnalyzer data ─────────────────────
-        const codeSummary = generateCodeSummaryYaml(siteAnalysis, proxyPort, appUrl, projectName, additionalInstructions || "");
+        // ── SMART config files from real crawl data ─────────────────────────
+        const codeSummary = generateCodeSummaryYaml(siteAnalysis, proxyPort, projectName);
         await fs.writeFile(path.join(testspriteDir, "code_summary.yaml"), codeSummary);
-        console.log("[MCP] Smart code_summary.yaml written from site analysis");
+        console.log("[MCP] Smart code_summary.yaml written from real crawl");
 
         const prdDir = path.join(testspriteDir, "prd_files");
         await fs.mkdir(prdDir, { recursive: true });
-        const rawPrd = generateRequirementsMd(siteAnalysis, appUrl, projectName, additionalInstructions || "");
+        const rawPrd = generateRequirementsMd(siteAnalysis);
         await fs.writeFile(path.join(prdDir, "requirements.md"), rawPrd);
-        console.log("[MCP] Smart requirements.md written from site analysis");
+        console.log("[MCP] Smart requirements.md written from real crawl");
 
-        // Build the full smart instruction (replaces credential-injected fullInstruction)
-        const smartInstruction = buildSmartInstruction(siteAnalysis, appUrl, additionalInstructions, testEmail, testPassword);
+        // Build smart instruction from real crawl data
+        const smartInstruction = buildSmartInstruction(siteAnalysis, testEmail, testPassword);
         console.log("[MCP] Smart instruction preview:", smartInstruction.substring(0, 400));
 
         console.log("[MCP] Pre-created TestSprite config + smart code_summary.yaml + requirements.md");
