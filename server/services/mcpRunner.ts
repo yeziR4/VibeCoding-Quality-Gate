@@ -4,6 +4,7 @@ import { storage } from "../storage";
 import { cloneRepo, cleanupRepo } from "./repoManager";
 import { calculateScore } from "./scoreCalculator";
 import { analyzeSite, generateCodeSummaryYaml, generateRequirementsMd, buildSmartInstruction } from "./siteAnalyzer";
+import { createTempEmailSession, deleteTempEmailSession } from "./tempEmailService";
 import * as fs from "fs/promises";
 import * as path from "path";
 import * as http from "http";
@@ -128,6 +129,40 @@ class MCPSession {
       try {
         await storage.updateSession(this.sessionId, { status: "running" });
 
+        // ── STEP -1: Create temp email identity for this test run ─────────
+        this.emitStatus("creating_email", "📧 Creating TestSprite test identity...", 2);
+        const emailSession = createTempEmailSession(this.sessionId);
+        let autoEmail: string | null = null;
+        let autoPassword: string | null = null;
+        try {
+          await emailSession.create();
+          const shortId = this.sessionId.substring(0, 8);
+          await emailSession.setUsername(`vibegate-${shortId}`);
+          autoEmail = emailSession.email;
+          autoPassword = `VibeTest@${shortId}!`;
+
+          emailSession.startPolling((newEmail) => {
+            console.log(`[TEMPMAIL] 📨 New email! Subject: ${newEmail.subject}`);
+            this.io.to(this.sessionId).emit("email_received", { email: emailSession.getSummary() });
+            if (newEmail.verificationLink) {
+              emailSession.autoClickVerificationLinks().then((clicked) => {
+                console.log("[TEMPMAIL] Auto-clicked:", clicked);
+                this.io.to(this.sessionId).emit("email_verified", { link: newEmail.verificationLink, clicked: true });
+              });
+            }
+          });
+
+          this.emitStatus("email_ready", `✅ Test email ready: ${autoEmail}`, 4);
+          console.log(`[MCP] Test email: ${autoEmail} | Password: ${autoPassword}`);
+        } catch (emailErr: any) {
+          console.error("[MCP] Temp email creation failed (continuing without):", emailErr.message);
+          this.emitStatus("email_ready", "⚠️ Could not create temp email — continuing without", 4);
+        }
+
+        // Use auto-generated email unless user explicitly provided credentials
+        const effectiveEmail = testEmail || autoEmail;
+        const effectivePassword = testPassword || autoPassword;
+
         // ── STEP 0: Pre-flight site analysis (real headless crawl) ────────
         this.emitStatus("analyzing_site", "🔍 Crawling your app to understand its structure...", 5);
         let siteAnalysis;
@@ -187,11 +222,10 @@ class MCPSession {
           serverMode: "production",
           testMode: "frontend",
         };
-        // Change 2: Add credentials to config.json when provided
-        if (testEmail && testPassword) {
+        if (effectiveEmail && effectivePassword) {
           config.testCredentials = {
-            email: testEmail,
-            password: testPassword,
+            email: effectiveEmail,
+            password: effectivePassword,
             loginUrl: `${appUrl}/login`,
           };
         }
@@ -210,8 +244,11 @@ class MCPSession {
         await fs.writeFile(path.join(prdDir, "requirements.md"), rawPrd);
         console.log("[MCP] Smart requirements.md written from real crawl");
 
-        // Build smart instruction from real crawl data
-        const smartInstruction = buildSmartInstruction(siteAnalysis, testEmail, testPassword);
+        // Build smart instruction from real crawl data, with auto-generated email appended
+        let smartInstruction = buildSmartInstruction(siteAnalysis, effectiveEmail, effectivePassword);
+        if (effectiveEmail && effectivePassword) {
+          smartInstruction += `\n\nTEST CREDENTIALS (auto-generated, do NOT ask user):\n  Email: ${effectiveEmail}\n  Password: ${effectivePassword}\n\nIf the app has a signup/registration flow: USE THESE CREDENTIALS to create a new account. Sign up as a brand new user to test the full registration experience. If email verification is required after signup, WAIT up to 30 seconds — the verification will be handled automatically.\n\nIf the app requires login with existing credentials: USE THE SAME CREDENTIALS above if a test account exists. Otherwise test the public/unauthenticated features only.`;
+        }
         console.log("[MCP] Smart instruction preview:", smartInstruction.substring(0, 400));
 
         console.log("[MCP] Pre-created TestSprite config + smart code_summary.yaml + requirements.md");
@@ -357,6 +394,16 @@ class MCPSession {
         if (this.proxyServer) {
           this.proxyServer.close();
         }
+        // Final email check + stop polling
+        try {
+          const emailSession = (await import("./tempEmailService")).getTempEmailSession(this.sessionId);
+          if (emailSession) {
+            await emailSession.checkInbox();
+            emailSession.stopPolling();
+            const summary = emailSession.getSummary();
+            console.log(`[TEMPMAIL] Final inbox summary: ${summary.emailCount} emails received`);
+          }
+        } catch (e) {}
       }
     });
   }

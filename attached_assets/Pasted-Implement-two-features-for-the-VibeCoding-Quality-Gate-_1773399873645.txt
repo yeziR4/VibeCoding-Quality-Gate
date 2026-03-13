@@ -1,0 +1,595 @@
+Implement two features for the VibeCoding Quality Gate project.
+
+════════════════════════════════════════════════════════════
+FEATURE 1: Test Video — Clean "Watch Replay" UI (15 min job)
+════════════════════════════════════════════════════════════
+
+FILE: client/src/components/TestResultsTable.jsx (or Report.jsx)
+
+REMOVE: Any broken iframe or embed attempts for TestSprite video URLs.
+
+REPLACE with a clean "Watch Replay" card component for each test case
+that HAS a visualizationUrl:
+
+───────────────────────────────────────────────────────────
+function TestReplayButton({ url, testId }) {
+  const [copied, setCopied] = React.useState(false);
+  
+  if (!url) return null;
+  
+  const handleCopy = () => {
+    navigator.clipboard.writeText(url);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+  
+  return (
+    <div className="flex items-center gap-2">
+      <a
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 
+                   text-white text-xs font-medium rounded-lg transition-colors"
+        title="Opens in TestSprite — requires your TestSprite login"
+      >
+        <span>▶</span>
+        <span>Watch Replay</span>
+      </a>
+      <button
+        onClick={handleCopy}
+        className="p-1.5 text-gray-400 hover:text-white transition-colors"
+        title="Copy link"
+      >
+        {copied ? '✓' : '⎘'}
+      </button>
+    </div>
+  );
+}
+───────────────────────────────────────────────────────────
+
+Add a small info banner ONCE at the top of the test results section:
+  "▶ Test replay videos open in TestSprite. Make sure you're logged 
+   in at testsprite.com before clicking Watch Replay."
+
+Display this banner only when at least one test has a visualizationUrl.
+
+That is ALL that is needed for Feature 1. Do not attempt iframes or 
+video downloads — TestSprite videos are auth-protected and cannot be 
+embedded. The button approach is the correct solution.
+
+════════════════════════════════════════════════════════════
+FEATURE 2: TestSprite Gets Its Own Email + Live Inbox Monitor
+════════════════════════════════════════════════════════════
+
+This is the big one. Build a complete temp-email system so TestSprite 
+acts as a real new user on any site — no user credentials needed.
+
+── STEP 2A: Install dependencies ──────────────────────────
+npm install node-fetch cheerio
+
+── STEP 2B: Create server/services/tempEmailService.js ────
+
+Create this complete file:
+
+───────────────────────────────────────────────────────────
+'use strict';
+
+// GuerrillaMail public API — completely free, no API key needed
+// Docs: https://www.guerrillamail.com/GuerrillaMailAPI.html
+const API = 'https://api.guerrillamail.com/ajax.php';
+
+class TempEmailSession {
+  constructor() {
+    this.email = null;
+    this.sessionId = null;       // PHPSESSID cookie
+    this.sessionToken = null;    // sid_token from API
+    this.inbox = [];
+    this.pollingInterval = null;
+    this.onEmailReceived = null; // callback(email)
+    this.seqNum = 0;
+  }
+
+  async _call(params, method = 'GET') {
+    const fetch = (await import('node-fetch')).default;
+    const base = `${API}?f=${params.f}&ip=1.2.3.4&agent=VibeCrawler`;
+    const extra = Object.entries(params)
+      .filter(([k]) => k !== 'f')
+      .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+      .join('&');
+    const url = extra ? `${base}&${extra}` : base;
+
+    const headers = { 'Content-Type': 'application/x-www-form-urlencoded' };
+    if (this.sessionId) headers['Cookie'] = `PHPSESSID=${this.sessionId}`;
+
+    const res = await fetch(url, { method, headers, timeout: 10000 });
+    
+    // Extract updated session cookie
+    const setCookie = res.headers.get('set-cookie') || '';
+    const match = setCookie.match(/PHPSESSID=([^;]+)/);
+    if (match) this.sessionId = match[1];
+
+    const data = await res.json();
+    return data;
+  }
+
+  // Create a new temp email address
+  async create() {
+    console.log('[TEMPMAIL] Creating new temp email...');
+    const data = await this._call({ f: 'get_email_address' });
+    
+    this.email = data.email_addr;
+    this.sessionToken = data.sid_token;
+    
+    console.log(`[TEMPMAIL] Created: ${this.email}`);
+    return this.email;
+  }
+
+  // Set a specific username (e.g., vibegate-abc123)
+  async setUsername(username) {
+    const data = await this._call({ 
+      f: 'set_email_user', 
+      email_user: username,
+      sid_token: this.sessionToken || ''
+    }, 'POST');
+    
+    this.email = data.email_addr;
+    console.log(`[TEMPMAIL] Set username, new address: ${this.email}`);
+    return this.email;
+  }
+
+  // Check for new emails (non-destructive poll)
+  async checkInbox() {
+    const data = await this._call({ 
+      f: 'check_email',
+      seq: this.seqNum,
+      sid_token: this.sessionToken || ''
+    });
+    
+    const list = data.list || [];
+    const newEmails = [];
+    
+    for (const msg of list) {
+      const id = String(msg.mail_id);
+      if (!this.inbox.find(m => String(m.mail_id) === id)) {
+        const full = await this.fetchEmail(id);
+        if (full) {
+          newEmails.push(full);
+          this.inbox.push(full);
+          if (this.onEmailReceived) this.onEmailReceived(full);
+        }
+      }
+    }
+    
+    if (list.length > 0) {
+      this.seqNum = Math.max(...list.map(m => parseInt(m.mail_id) || 0));
+    }
+    
+    return newEmails;
+  }
+
+  // Fetch full email body
+  async fetchEmail(emailId) {
+    try {
+      const data = await this._call({ 
+        f: 'fetch_email', 
+        email_id: emailId,
+        sid_token: this.sessionToken || ''
+      });
+      return {
+        id: emailId,
+        from: data.mail_from || '',
+        subject: data.mail_subject || '',
+        body: data.mail_body || '',
+        timestamp: new Date().toISOString(),
+        verificationCode: extractVerificationCode(data.mail_body || ''),
+        verificationLink: extractVerificationLink(data.mail_body || '')
+      };
+    } catch (err) {
+      console.error('[TEMPMAIL] fetchEmail error:', err.message);
+      return null;
+    }
+  }
+
+  // Start polling every 3 seconds
+  startPolling(onEmail) {
+    this.onEmailReceived = onEmail;
+    this.pollingInterval = setInterval(() => {
+      this.checkInbox().catch(err => 
+        console.error('[TEMPMAIL] Poll error:', err.message)
+      );
+    }, 3000);
+    console.log(`[TEMPMAIL] Started polling for ${this.email}`);
+  }
+
+  stopPolling() {
+    if (this.pollingInterval) {
+      clearInterval(this.pollingInterval);
+      this.pollingInterval = null;
+    }
+    console.log('[TEMPMAIL] Stopped polling');
+  }
+
+  // Auto-click any verification link found in emails
+  async autoClickVerificationLinks() {
+    const fetch = (await import('node-fetch')).default;
+    const clicked = [];
+    
+    for (const email of this.inbox) {
+      if (email.verificationLink) {
+        try {
+          console.log(`[TEMPMAIL] Auto-clicking verification link: ${email.verificationLink}`);
+          await fetch(email.verificationLink, { 
+            method: 'GET', 
+            timeout: 10000,
+            redirect: 'follow'
+          });
+          clicked.push(email.verificationLink);
+          email.autoClicked = true;
+          console.log(`[TEMPMAIL] ✅ Auto-clicked: ${email.verificationLink}`);
+        } catch (err) {
+          console.error('[TEMPMAIL] Auto-click failed:', err.message);
+        }
+      }
+    }
+    return clicked;
+  }
+
+  getSummary() {
+    return {
+      email: this.email,
+      emailCount: this.inbox.length,
+      emails: this.inbox.map(e => ({
+        id: e.id,
+        from: e.from,
+        subject: e.subject,
+        timestamp: e.timestamp,
+        hasVerificationCode: !!e.verificationCode,
+        hasVerificationLink: !!e.verificationLink,
+        verificationCode: e.verificationCode,
+        autoClicked: e.autoClicked || false
+      }))
+    };
+  }
+}
+
+// ── Extraction helpers ─────────────────────────────────────
+
+function extractVerificationCode(body) {
+  if (!body) return null;
+  const text = body.replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ');
+  
+  // Pattern: 6-8 digit OTP codes
+  const patterns = [
+    /\b([0-9]{6})\b/,                          // 6-digit OTP
+    /\b([0-9]{8})\b/,                           // 8-digit OTP
+    /code[:\s]+([A-Z0-9]{4,8})/i,              // "code: ABC123"
+    /verification[:\s]+([A-Z0-9]{4,8})/i,      // "verification: ABC123"
+    /token[:\s]+([A-Z0-9]{8,})/i,              // "token: XYZ..."
+    /pin[:\s]+([0-9]{4,6})/i                   // "pin: 1234"
+  ];
+  
+  for (const p of patterns) {
+    const m = text.match(p);
+    if (m) return m[1];
+  }
+  return null;
+}
+
+function extractVerificationLink(body) {
+  if (!body) return null;
+  
+  // Look for verification/confirm/activate links
+  const patterns = [
+    /href=["']([^"']*(?:verify|verif|confirm|activate|activation|email-confirm|validate)[^"']*)/i,
+    /href=["']([^"']*token=[^"']{20,}[^"']*)/i,
+    /\b(https?:\/\/[^\s<>"]+(?:verify|confirm|activate|token)[^\s<>"]*)/i
+  ];
+  
+  for (const p of patterns) {
+    const m = body.match(p);
+    if (m) {
+      let link = m[1].replace(/&amp;/g, '&');
+      // Clean up HTML entities
+      link = link.replace(/&#[0-9]+;/g, '');
+      if (link.startsWith('http')) return link;
+    }
+  }
+  return null;
+}
+
+// ── Session store ──────────────────────────────────────────
+const sessions = new Map();
+
+function createSession(sessionId) {
+  const s = new TempEmailSession();
+  sessions.set(sessionId, s);
+  return s;
+}
+
+function getSession(sessionId) {
+  return sessions.get(sessionId);
+}
+
+function deleteSession(sessionId) {
+  const s = sessions.get(sessionId);
+  if (s) s.stopPolling();
+  sessions.delete(sessionId);
+}
+
+module.exports = { createSession, getSession, deleteSession, TempEmailSession };
+───────────────────────────────────────────────────────────
+
+── STEP 2C: Add API endpoints to server/routes/gate.js ────
+
+Add these 3 new routes:
+
+───────────────────────────────────────────────────────────
+const { createSession: createEmailSession, getSession: getEmailSession } = 
+  require('../services/tempEmailService');
+
+// GET /api/gate/temp-email/:sessionId
+// Returns the current temp email address and inbox for a session
+router.get('/api/gate/temp-email/:sessionId', (req, res) => {
+  const session = getEmailSession(req.params.sessionId);
+  if (!session) return res.status(404).json({ error: 'Session not found' });
+  res.json(session.getSummary());
+});
+
+// POST /api/gate/temp-email/:sessionId/refresh  
+// Manually trigger inbox check
+router.post('/api/gate/temp-email/:sessionId/refresh', async (req, res) => {
+  const session = getEmailSession(req.params.sessionId);
+  if (!session) return res.status(404).json({ error: 'Session not found' });
+  const newEmails = await session.checkInbox();
+  res.json({ newEmails: newEmails.length, inbox: session.getSummary() });
+});
+
+// POST /api/gate/temp-email/:sessionId/auto-verify
+// Auto-click all verification links found in inbox
+router.post('/api/gate/temp-email/:sessionId/auto-verify', async (req, res) => {
+  const session = getEmailSession(req.params.sessionId);
+  if (!session) return res.status(404).json({ error: 'Session not found' });
+  const clicked = await session.autoClickVerificationLinks();
+  res.json({ clicked, inbox: session.getSummary() });
+});
+───────────────────────────────────────────────────────────
+
+── STEP 2D: Integrate into mcpRunner.js ───────────────────
+
+At the START of the run() method in MCPSession, BEFORE site analysis,
+add the temp email creation:
+
+───────────────────────────────────────────────────────────
+const { createSession: createEmailSession } = require('./tempEmailService');
+
+// Create temp email for this test session
+this.emitProgress(2, 'creating_email', '📧 Creating TestSprite test email...');
+
+const emailSession = createEmailSession(this.sessionId);
+await emailSession.create();
+
+// Use a recognizable username: vibegate-{short-session-id}
+const shortId = this.sessionId.substring(0, 8);
+await emailSession.setUsername(`vibegate-${shortId}`);
+
+this.testEmail = emailSession.email;
+this.testPassword = `VibeTest@${shortId}!`;
+
+console.log(`[MCP] Test email created: ${this.testEmail}`);
+console.log(`[MCP] Test password: ${this.testPassword}`);
+
+// Start monitoring inbox
+emailSession.startPolling((newEmail) => {
+  console.log(`[TEMPMAIL] 📨 New email received! Subject: ${newEmail.subject}`);
+  
+  // Emit to frontend via socket
+  if (this.io) {
+    this.io.to(this.sessionId).emit('email_received', {
+      email: emailSession.getSummary()
+    });
+  }
+  
+  // Auto-click verification links immediately when they arrive
+  if (newEmail.verificationLink) {
+    console.log('[TEMPMAIL] 🔗 Verification link detected — auto-clicking...');
+    emailSession.autoClickVerificationLinks().then(clicked => {
+      console.log('[TEMPMAIL] Auto-clicked:', clicked);
+      if (this.io) {
+        this.io.to(this.sessionId).emit('email_verified', {
+          link: newEmail.verificationLink,
+          clicked: true
+        });
+      }
+    });
+  }
+});
+
+this.emitProgress(4, 'email_ready', 
+  `✅ Test email ready: ${this.testEmail}`
+);
+───────────────────────────────────────────────────────────
+
+IMPORTANT: Pass testEmail and testPassword into the smartInstruction
+that gets sent to TestSprite. Append this to the instruction string:
+
+───────────────────────────────────────────────────────────
+const emailInstruction = `
+TEST CREDENTIALS (auto-generated, do NOT ask user):
+  Email: ${this.testEmail}
+  Password: ${this.testPassword}
+
+If the app has a signup/registration flow: 
+  USE THESE CREDENTIALS to create a new account.
+  Sign up as a brand new user to test the full registration experience.
+  If email verification is required after signup, WAIT up to 30 seconds 
+  — the verification will be handled automatically.
+
+If the app requires login with existing credentials:
+  USE THE SAME CREDENTIALS above if a test account exists.
+  Otherwise test the public/unauthenticated features only.
+`;
+
+const finalInstruction = smartInstruction + emailInstruction;
+───────────────────────────────────────────────────────────
+
+Also store in the gate session object:
+  session.testEmail = this.testEmail
+  session.testPassword = this.testPassword  
+  session.emailInbox = [] (updated via polling)
+
+When the test run completes, call emailSession.stopPolling().
+Also do a final inbox check: await emailSession.checkInbox()
+Store final emailSession.getSummary() in the session as session.emailSummary.
+
+── STEP 2E: Frontend — Live Email Monitor panel ────────────
+
+Add a new component: client/src/components/LiveEmailMonitor.jsx
+
+───────────────────────────────────────────────────────────
+import React, { useState, useEffect } from 'react';
+
+export default function LiveEmailMonitor({ sessionId, socket }) {
+  const [emailData, setEmailData] = useState(null);
+  
+  // Listen for real-time email events via socket
+  useEffect(() => {
+    if (!socket || !sessionId) return;
+    
+    socket.on('email_received', (data) => {
+      setEmailData(data.email);
+    });
+    
+    socket.on('email_verified', (data) => {
+      // Refresh email data to show auto-clicked status
+      fetchEmailData();
+    });
+    
+    return () => {
+      socket.off('email_received');
+      socket.off('email_verified');
+    };
+  }, [socket, sessionId]);
+  
+  const fetchEmailData = async () => {
+    try {
+      const res = await fetch(`/api/gate/temp-email/${sessionId}`);
+      if (res.ok) setEmailData(await res.json());
+    } catch (e) {}
+  };
+  
+  // Poll every 5s as fallback
+  useEffect(() => {
+    if (!sessionId) return;
+    fetchEmailData();
+    const interval = setInterval(fetchEmailData, 5000);
+    return () => clearInterval(interval);
+  }, [sessionId]);
+  
+  if (!emailData?.email) return null;
+  
+  return (
+    <div className="bg-gray-800 border border-gray-700 rounded-xl p-4 mb-6">
+      <div className="flex items-center justify-between mb-3">
+        <h3 className="text-white font-semibold flex items-center gap-2">
+          <span>📧</span>
+          <span>TestSprite Test Identity</span>
+        </h3>
+        <span className="text-xs text-gray-400">Auto-generated • No credentials needed</span>
+      </div>
+      
+      {/* Test email display */}
+      <div className="bg-gray-900 rounded-lg p-3 mb-3 flex items-center justify-between">
+        <div>
+          <p className="text-xs text-gray-400 mb-0.5">Testing as</p>
+          <p className="text-green-400 font-mono font-medium">{emailData.email}</p>
+        </div>
+        <div className="text-right">
+          <p className="text-xs text-gray-400 mb-0.5">Emails received</p>
+          <p className="text-white font-bold text-lg">{emailData.emailCount}</p>
+        </div>
+      </div>
+      
+      {/* Inbox messages */}
+      {emailData.emails?.length > 0 && (
+        <div className="space-y-2">
+          <p className="text-xs text-gray-400 font-medium uppercase tracking-wide">Inbox</p>
+          {emailData.emails.map((email) => (
+            <div key={email.id} 
+                 className="bg-gray-900 border border-gray-700 rounded-lg p-3">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex-1 min-w-0">
+                  <p className="text-white text-sm font-medium truncate">{email.subject}</p>
+                  <p className="text-gray-400 text-xs truncate">from {email.from}</p>
+                </div>
+                <div className="flex flex-col items-end gap-1 shrink-0">
+                  {email.hasVerificationCode && (
+                    <span className="px-2 py-0.5 bg-yellow-900/50 border border-yellow-600/50 
+                                     text-yellow-300 text-xs rounded-full">
+                      🔑 Code: {email.verificationCode}
+                    </span>
+                  )}
+                  {email.hasVerificationLink && (
+                    <span className={`px-2 py-0.5 text-xs rounded-full border ${
+                      email.autoClicked 
+                        ? 'bg-green-900/50 border-green-600/50 text-green-300' 
+                        : 'bg-blue-900/50 border-blue-600/50 text-blue-300'
+                    }`}>
+                      {email.autoClicked ? '✅ Auto-verified' : '🔗 Verifying...'}
+                    </span>
+                  )}
+                </div>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+      
+      {/* Waiting state */}
+      {emailData.emailCount === 0 && (
+        <div className="text-center py-3">
+          <div className="inline-flex items-center gap-2 text-gray-400 text-sm">
+            <div className="w-2 h-2 bg-green-500 rounded-full animate-pulse"></div>
+            <span>Monitoring inbox • Waiting for emails...</span>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+───────────────────────────────────────────────────────────
+
+Add <LiveEmailMonitor sessionId={sessionId} socket={socket} /> 
+to the ProgressTracker page — show it AS SOON as the sessionId is 
+available (during the test run), not just on the report page.
+
+Also include emailSummary on the final Report page in a 
+collapsed section showing the full email history.
+
+── STEP 2F: Add to progress stepper ───────────────────────
+
+Add two new steps at the START of the progress stepper in 
+ProgressTracker.jsx or wherever the steps array is defined:
+
+  { id: 'creating_email',  label: 'Creating Test Identity',  icon: '📧' },
+  { id: 'email_ready',     label: 'Test Email Ready',         icon: '✅' },
+
+These should appear BEFORE the "Analyzing App" step.
+
+════════════════════════════════════════════════════════════
+VERIFICATION TEST
+════════════════════════════════════════════════════════════
+
+After implementation, test in the browser console:
+  fetch('/api/gate/temp-email/TEST_SESSION_ID').then(r=>r.json()).then(console.log)
+  // Should return: { email: null, emailCount: 0, emails: [] } if session doesn't exist
+  // Expected 404 since no session — that's correct
+
+To manually verify GuerrillaMail works, test in Node REPL:
+  const fetch = require('node-fetch');
+  fetch('https://api.guerrillamail.com/ajax.php?f=get_email_address&ip=1.2.3.4&agent=test')
+    .then(r=>r.json()).then(console.log)
+  // Should return: { email_addr: "random@guerrillamailblock.com", ... }
+
+Then submit a real test to the Quality Gate and watch the progress tracker
+show "✅ Test email ready: vibegate-abc@grr.la" in the first step.

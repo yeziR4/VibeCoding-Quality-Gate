@@ -1,10 +1,45 @@
+import { useState } from "react";
 import { useParams, useLocation } from "wouter";
 import { motion } from "framer-motion";
-import { ArrowLeft, ExternalLink, Github, TerminalSquare, AlertCircle, FileText, Copy, Plus, RotateCcw } from "lucide-react";
+import { ArrowLeft, ExternalLink, Github, TerminalSquare, AlertCircle, FileText, Copy, Plus, RotateCcw, Play, Check, Info } from "lucide-react";
 import { useGateReport } from "@/hooks/use-gate";
 import { QualityScoreBadge } from "@/components/QualityScoreBadge";
 import { MarkdownRenderer } from "@/components/MarkdownRenderer";
 import { useToast } from "@/hooks/use-toast";
+
+function TestReplayButton({ url, testId }: { url: string; testId: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = () => {
+    navigator.clipboard.writeText(url);
+    setCopied(true);
+    setTimeout(() => setCopied(false), 2000);
+  };
+
+  return (
+    <div className="flex items-center gap-1.5">
+      <a
+        href={url}
+        target="_blank"
+        rel="noopener noreferrer"
+        data-testid={`link-watch-${testId}`}
+        title="Opens in TestSprite — requires your TestSprite login"
+        className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium rounded-lg transition-colors whitespace-nowrap"
+      >
+        <Play className="w-3 h-3 fill-current" />
+        Watch Replay
+      </a>
+      <button
+        onClick={handleCopy}
+        data-testid={`button-copy-url-${testId}`}
+        title="Copy link"
+        className="p-1.5 text-muted-foreground hover:text-white transition-colors rounded"
+      >
+        {copied ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+      </button>
+    </div>
+  );
+}
 
 interface TestCase {
   id: string;
@@ -294,7 +329,7 @@ export default function Report() {
                 transition={{ delay: 0.25 }}
                 className="glass-panel rounded-2xl p-6 sm:p-8"
               >
-                <h3 className="text-lg font-semibold text-white mb-5 flex items-center gap-2 font-display">
+                <h3 className="text-lg font-semibold text-white mb-4 flex items-center gap-2 font-display">
                   <TerminalSquare className="w-5 h-5 text-primary" />
                   Test Cases
                   <span className="ml-1 text-xs bg-white/10 text-muted-foreground px-2 py-0.5 rounded-full">
@@ -306,6 +341,18 @@ export default function Report() {
                     </span>
                   )}
                 </h3>
+
+                {/* Replay info banner — shown only when videos exist */}
+                {testCases.some(tc => tc.visualizationUrl) && (
+                  <div className="flex items-start gap-2 px-4 py-3 mb-4 bg-blue-950/40 border border-blue-700/40 rounded-xl text-xs text-blue-200">
+                    <Info className="w-3.5 h-3.5 mt-0.5 shrink-0 text-blue-400" />
+                    <span>
+                      <strong>Test replay videos</strong> open in TestSprite. Make sure you're logged in at{" "}
+                      <a href="https://testsprite.com" target="_blank" rel="noreferrer" className="underline text-blue-300 hover:text-blue-200">testsprite.com</a>{" "}
+                      before clicking Watch Replay.
+                    </span>
+                  </div>
+                )}
 
                 <div className="space-y-3">
                   {Object.values(categories).map(({ name: cat, tests, passed: catPassed }) => (
@@ -364,17 +411,10 @@ export default function Report() {
                                 </div>
                               </div>
 
-                              {/* FIX 1 — Watch Test button */}
                               {tc.visualizationUrl && (
-                                <a
-                                  href={tc.visualizationUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  data-testid={`link-watch-${tc.id}`}
-                                  className="flex-shrink-0 inline-flex items-center gap-1.5 px-3 py-1.5 bg-purple-600/20 hover:bg-purple-600/40 border border-purple-500/30 hover:border-purple-400 text-purple-300 text-xs font-medium rounded-full transition-all duration-200 whitespace-nowrap"
-                                >
-                                  🎬 Watch
-                                </a>
+                                <div className="flex-shrink-0">
+                                  <TestReplayButton url={tc.visualizationUrl} testId={tc.id} />
+                                </div>
                               )}
                             </div>
                           </div>

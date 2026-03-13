@@ -73,7 +73,7 @@
   
   /* Markdown Styles */
   .prose-dark {
-    @apply text-muted-foreground;
+    @apply text-foreground/85;
   }
   .prose-dark h1, .prose-dark h2, .prose-dark h3, .prose-dark h4 {
     @apply text-foreground font-display mt-8 mb-4 font-semibold;
@@ -81,18 +81,19 @@
   .prose-dark h1 { @apply text-3xl; }
   .prose-dark h2 { @apply text-2xl border-b border-border pb-2; }
   .prose-dark h3 { @apply text-xl; }
-  .prose-dark p { @apply my-4 leading-relaxed; }
+  .prose-dark p { @apply my-4 leading-relaxed text-foreground/85; }
   .prose-dark ul { @apply list-disc list-outside ml-6 my-4 space-y-2; }
   .prose-dark ol { @apply list-decimal list-outside ml-6 my-4 space-y-2; }
-  .prose-dark li { @apply leading-relaxed; }
+  .prose-dark li { @apply leading-relaxed text-foreground/85; }
+  .prose-dark strong { @apply text-foreground font-semibold; }
   .prose-dark code { @apply bg-secondary/80 text-foreground px-1.5 py-0.5 rounded-md text-sm font-mono border border-border; }
   .prose-dark pre { @apply bg-black border border-border p-4 rounded-xl overflow-x-auto my-6; }
   .prose-dark pre code { @apply bg-transparent p-0 text-sm border-0 text-gray-300; }
   .prose-dark a { @apply text-primary hover:text-primary/80 underline underline-offset-4 decoration-primary/30 transition-colors; }
-  .prose-dark blockquote { @apply border-l-4 border-primary/50 pl-4 italic text-muted-foreground/80 my-4 bg-primary/5 py-2 pr-4 rounded-r-lg; }
+  .prose-dark blockquote { @apply border-l-4 border-primary/50 pl-4 italic text-foreground/60 my-4 bg-primary/5 py-2 pr-4 rounded-r-lg; }
   .prose-dark table { @apply w-full text-left border-collapse my-6 text-sm; }
-  .prose-dark th { @apply border-b border-border p-3 font-medium text-foreground bg-secondary/30; }
-  .prose-dark td { @apply border-b border-border/50 p-3; }
+  .prose-dark th { @apply border-b border-border p-3 font-semibold text-foreground bg-secondary/30; }
+  .prose-dark td { @apply border-b border-border/50 p-3 text-foreground/85; }
   .prose-dark tr:last-child td { @apply border-0; }
 }
 

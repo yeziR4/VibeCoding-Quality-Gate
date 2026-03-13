@@ -6,6 +6,7 @@ import { api } from "@shared/routes";
 import { z } from "zod";
 import { startMCPRunner } from "./services/mcpRunner";
 import { analyzeSite, generateCodeSummaryYaml, buildSmartInstruction } from "./services/siteAnalyzer";
+import { getTempEmailSession } from "./services/tempEmailService";
 
 export async function registerRoutes(
   httpServer: Server,
@@ -63,6 +64,27 @@ export async function registerRoutes(
       return res.status(404).json({ message: "Session not found" });
     }
     res.json(session);
+  });
+
+  // Temp email API
+  app.get("/api/gate/temp-email/:sessionId", (req, res) => {
+    const session = getTempEmailSession(req.params.sessionId);
+    if (!session) return res.status(404).json({ error: "Session not found" });
+    res.json(session.getSummary());
+  });
+
+  app.post("/api/gate/temp-email/:sessionId/refresh", async (req, res) => {
+    const session = getTempEmailSession(req.params.sessionId);
+    if (!session) return res.status(404).json({ error: "Session not found" });
+    const newEmails = await session.checkInbox();
+    res.json({ newEmails: newEmails.length, inbox: session.getSummary() });
+  });
+
+  app.post("/api/gate/temp-email/:sessionId/auto-verify", async (req, res) => {
+    const session = getTempEmailSession(req.params.sessionId);
+    if (!session) return res.status(404).json({ error: "Session not found" });
+    const clicked = await session.autoClickVerificationLinks();
+    res.json({ clicked, inbox: session.getSummary() });
   });
 
   // Preview crawl endpoint — lets the form show detected app type before submission

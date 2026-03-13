@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
 import { motion, AnimatePresence } from "framer-motion";
-import { CheckCircle2, Circle, Code2, Cpu, FileText, Globe, Loader2, PlayCircle, Search, Settings, Sparkles } from "lucide-react";
+import { CheckCircle2, Circle, Code2, Cpu, FileText, Globe, Loader2, Mail, PlayCircle, Search, Settings, Sparkles } from "lucide-react";
 import { useLocation } from "wouter";
 import { useSocket, StatusEvent } from "@/hooks/use-socket";
+import { LiveEmailMonitor } from "@/components/LiveEmailMonitor";
 
 interface ProgressTrackerProps {
   sessionId: string;
@@ -10,20 +11,22 @@ interface ProgressTrackerProps {
 
 const STAGES = [
   { id: "queued",          label: "Queued",                icon: Circle },
-  { id: "analyzing_site", label: "🔍 Analyzing App",       icon: Globe },
-  { id: "site_analyzed",  label: "✅ App Understood",      icon: Sparkles },
-  { id: "bootstrapping",  label: "Setting Up TestSprite",  icon: Settings },
-  { id: "analyzing",      label: "Code Analysis",          icon: Search },
-  { id: "generating_prd", label: "Generating Test Specs",  icon: FileText },
-  { id: "planning",       label: "Planning Execution",     icon: Code2 },
-  { id: "executing",      label: "Running Tests",          icon: PlayCircle },
-  { id: "reporting",      label: "Generating Report",      icon: Cpu },
-  { id: "complete",       label: "Complete",               icon: CheckCircle2 },
+  { id: "creating_email",  label: "📧 Creating Test Identity", icon: Mail },
+  { id: "email_ready",     label: "✅ Test Email Ready",    icon: Mail },
+  { id: "analyzing_site",  label: "🔍 Analyzing App",       icon: Globe },
+  { id: "site_analyzed",   label: "✅ App Understood",      icon: Sparkles },
+  { id: "bootstrapping",   label: "Setting Up TestSprite",  icon: Settings },
+  { id: "analyzing",       label: "Code Analysis",          icon: Search },
+  { id: "generating_prd",  label: "Generating Test Specs",  icon: FileText },
+  { id: "planning",        label: "Planning Execution",     icon: Code2 },
+  { id: "executing",       label: "Running Tests",          icon: PlayCircle },
+  { id: "reporting",       label: "Generating Report",      icon: Cpu },
+  { id: "complete",        label: "Complete",               icon: CheckCircle2 },
 ];
 
 export function ProgressTracker({ sessionId }: ProgressTrackerProps) {
   const [, setLocation] = useLocation();
-  const { connected, error, onStatus } = useSocket(sessionId);
+  const { connected, error, onStatus, socket } = useSocket(sessionId);
   const [currentStage, setCurrentStage] = useState<string>("queued");
   const [logs, setLogs] = useState<{ id: string; time: string; msg: string; stage: string }[]>([]);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -59,10 +62,10 @@ export function ProgressTracker({ sessionId }: ProgressTrackerProps) {
   const currentStageIndex = STAGES.findIndex(s => s.id === currentStage);
 
   return (
-    <motion.div 
+    <motion.div
       initial={{ opacity: 0, scale: 0.95 }}
       animate={{ opacity: 1, scale: 1 }}
-      className="w-full max-w-4xl mx-auto space-y-8"
+      className="w-full max-w-4xl mx-auto space-y-6"
     >
       <div className="text-center space-y-2">
         <h2 className="text-3xl font-display font-bold">Agents at Work</h2>
@@ -149,6 +152,9 @@ export function ProgressTracker({ sessionId }: ProgressTrackerProps) {
 
         </div>
       </div>
+
+      {/* Live Email Monitor — shows as soon as email is ready */}
+      <LiveEmailMonitor sessionId={sessionId} socket={socket.current} />
     </motion.div>
   );
 }

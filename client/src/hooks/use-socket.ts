@@ -65,5 +65,5 @@ export function useSocket(sessionId?: string) {
     handlers.current.set("status", handler as (data: unknown) => void);
   };
 
-  return { connected, error, onStatus };
+  return { connected, error, onStatus, socket: socketRef };
 }
