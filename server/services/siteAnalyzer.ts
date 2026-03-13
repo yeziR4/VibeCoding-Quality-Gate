@@ -28,6 +28,7 @@ export interface SiteAnalysis {
   userFlows: UserFlow[];
   crawlMethod: string;
   crawlDurationMs: number;
+  heuristicNote?: string;
 }
 
 // ─── App type detection ────────────────────────────────────────────────────────
@@ -177,8 +178,31 @@ async function crawlWithFetch(url: string): Promise<string> {
 
 async function crawlWithPuppeteer(url: string): Promise<string> {
   let browser: any = null;
+
+  // Attempt 1: playwright-core (faster, more stable)
   try {
-    const puppeteer = require("puppeteer");
+    const playwrightModule = await import("playwright-core");
+    const chromium = playwrightModule.chromium;
+    browser = await chromium.launch({
+      headless: true,
+      args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu"],
+    });
+    const page = await browser.newPage();
+    await page.setDefaultNavigationTimeout(30000);
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
+    await new Promise((r) => setTimeout(r, 3000));
+    const html = await page.content();
+    await browser.close();
+    return html;
+  } catch (playwrightErr: any) {
+    if (browser) { try { await browser.close(); } catch {} browser = null; }
+    console.log("[ANALYZER] playwright-core failed:", playwrightErr.message);
+  }
+
+  // Attempt 2: puppeteer (dynamic import — avoids ESM require() error)
+  try {
+    const puppeteerModule = await import("puppeteer");
+    const puppeteer = (puppeteerModule as any).default ?? puppeteerModule;
     browser = await puppeteer.launch({
       headless: "new",
       args: [
@@ -192,37 +216,48 @@ async function crawlWithPuppeteer(url: string): Promise<string> {
     });
     const page = await browser.newPage();
     await page.setUserAgent("Mozilla/5.0 (compatible; VibeCrawler/1.0)");
-    await page.goto(url, { waitUntil: "networkidle2", timeout: 30000 });
-    await new Promise((r) => setTimeout(r, 2000)); // let JS settle
+    await page.goto(url, { waitUntil: "domcontentloaded", timeout: 25000 });
+    await new Promise((r) => setTimeout(r, 3000));
     const html = await page.content();
     await browser.close();
     return html;
-  } catch (err: any) {
-    if (browser) {
-      try { await browser.close(); } catch {}
-    }
-    throw new Error(`Puppeteer failed: ${err.message}`);
+  } catch (puppeteerErr: any) {
+    if (browser) { try { await browser.close(); } catch {} }
+    throw new Error(`Both headless options failed: ${puppeteerErr.message}`);
   }
 }
 
-async function crawlUrl(url: string): Promise<{ html: string; method: string }> {
+async function crawlUrl(url: string): Promise<{ html: string; method: string; sparseHtml?: string }> {
+  let sparseHtml: string | undefined;
+  console.log("[ANALYZER] Fetching (static):", url);
+
   try {
-    console.log("[ANALYZER] Fetching (static):", url);
     const html = await crawlWithFetch(url);
     const $test = cheerio.load(html);
     const bodyText = $test("body").text().replace(/\s+/g, " ").trim();
 
     if (bodyText.length < 300) {
-      console.log(`[ANALYZER] Sparse HTML (${bodyText.length} chars) — switching to headless browser`);
-      const renderedHtml = await crawlWithPuppeteer(url);
-      return { html: renderedHtml, method: "headless" };
+      sparseHtml = html; // save before headless attempt
+      console.log(`[ANALYZER] Sparse HTML (${bodyText.length} chars) — trying headless browser`);
+      try {
+        const renderedHtml = await crawlWithPuppeteer(url);
+        return { html: renderedHtml, method: "headless" };
+      } catch (headlessErr: any) {
+        console.log("[ANALYZER] Headless failed:", headlessErr.message, "— using sparse HTML heuristics");
+        return { html, method: "heuristic", sparseHtml: html };
+      }
     }
 
     return { html, method: "static" };
-  } catch (err: any) {
-    console.log("[ANALYZER] Static fetch failed:", err.message, "— trying headless");
-    const renderedHtml = await crawlWithPuppeteer(url);
-    return { html: renderedHtml, method: "headless" };
+  } catch (fetchErr: any) {
+    console.log("[ANALYZER] Static fetch failed:", fetchErr.message, "— trying headless");
+    try {
+      const renderedHtml = await crawlWithPuppeteer(url);
+      return { html: renderedHtml, method: "headless" };
+    } catch (headlessErr: any) {
+      console.log("[ANALYZER] Both fetch and headless failed:", headlessErr.message);
+      return { html: "", method: "failed" };
+    }
   }
 }
 
@@ -310,6 +345,161 @@ function extractRoutes(html: string, baseUrl: string): string[] {
   return Array.from(routes).slice(0, 10);
 }
 
+// ─── Heuristic helpers (for sparse/failed HTML) ───────────────────────────────
+
+function heuristicScore(text: string, keywords: string[]): number {
+  return keywords.filter((k) => text.includes(k)).length;
+}
+
+function extractDomainName(url: string): string {
+  try {
+    const host = new URL(url).hostname.replace("www.", "");
+    const name = host.split(".")[0];
+    return name.charAt(0).toUpperCase() + name.slice(1);
+  } catch {
+    return "Web App";
+  }
+}
+
+function inferButtons(appType: string, hasLogin: boolean): string[] {
+  const base = hasLogin ? ["Sign In", "Sign Up", "Get Started", "Log In", "Create Account"] : [];
+  const typeButtons: Record<string, string[]> = {
+    "dashboard-analytics": ["Start Free Trial", "View Dashboard", "Upload Data", "Generate Report", "Watch Demo"],
+    "saas-tool":           ["Start Free Trial", "View Demo", "Learn More", "Contact Sales"],
+    "ecommerce":           ["Add to Cart", "Buy Now", "Checkout", "Shop Now"],
+    "resume-builder":      ["Choose Template", "Generate Resume", "Download PDF", "Preview"],
+    "ai-chat":             ["Send", "New Chat", "Clear", "Submit"],
+    "blog-cms":            ["Read More", "Subscribe", "Share", "Comment"],
+    "booking-scheduler":   ["Book Now", "Check Availability", "Confirm"],
+  };
+  return [...base, ...(typeButtons[appType] || [])];
+}
+
+function generateFlowsFromHeuristics(appType: string, hasLogin: boolean, title: string, url: string): UserFlow[] {
+  if (appType === "dashboard-analytics" && hasLogin) {
+    return [{
+      name: "Sign Up and Access Dashboard",
+      description: "New user registers and accesses the main analytics dashboard",
+      steps: [
+        "Navigate to the home page",
+        "Click \"Get Started\" or \"Start Free Trial\" button",
+        "Fill in the registration form with the test email and password",
+        "Submit the form and verify redirect to dashboard or email confirmation",
+        "If email verification required — check the test inbox",
+        "After login, verify the main dashboard loads with charts/data panels",
+        "Click through the main navigation items",
+        "Verify charts or data visualizations render correctly",
+      ],
+    }, {
+      name: "Sign In with Existing Account",
+      description: "Returning user logs in and uses core features",
+      steps: [
+        "Click \"Sign In\" button",
+        "Enter the test email and password",
+        "Click the login button",
+        "Verify successful redirect to dashboard",
+        "Verify all navigation tabs are accessible",
+      ],
+    }];
+  }
+
+  if (appType === "saas-tool" && hasLogin) {
+    return [{
+      name: "Register and Explore Features",
+      description: "Test the complete onboarding flow",
+      steps: [
+        "Navigate to home page and verify landing page loads",
+        "Click \"Get Started\" or \"Sign Up\"",
+        "Complete registration with test credentials",
+        "Verify dashboard or onboarding flow loads",
+        "Click through each main feature/section",
+      ],
+    }];
+  }
+
+  return [{
+    name: "Core App Flow",
+    description: `Test the main functionality of ${title || "the app"}`,
+    steps: [
+      "Navigate to the home page",
+      hasLogin
+        ? "Click Sign Up / Get Started and register with test credentials"
+        : "Interact with the main UI elements",
+      "Verify the primary feature works correctly",
+      "Check for any error states or broken UI",
+    ],
+  }];
+}
+
+function runHeuristics(url: string, title: string, metaDesc: string, ogType: string): Omit<SiteAnalysis, "appUrl" | "crawlDurationMs"> {
+  const combined = [url, title, metaDesc].join(" ").toLowerCase();
+
+  const typeScores: Record<string, number> = {
+    "dashboard-analytics": heuristicScore(combined, ["analytics", "dashboard", "insights", "data", "visuali", "vizify", "metrics", "reports", "charts", "kpi"]),
+    "saas-tool":           heuristicScore(combined, ["free trial", "pricing", "features", "integrate", "workflow", "platform", "solution", "enterprise", "team"]),
+    "ecommerce":           heuristicScore(combined, ["shop", "buy", "cart", "product", "store", "order", "checkout"]),
+    "resume-builder":      heuristicScore(combined, ["resume", "cv", "template", "portfolio", "job", "career"]),
+    "ai-chat":             heuristicScore(combined, ["chat", "ai assistant", "gpt", "claude", "conversation", "prompt"]),
+    "blog-cms":            heuristicScore(combined, ["blog", "article", "post", "news", "content", "publish"]),
+    "booking-scheduler":   heuristicScore(combined, ["book", "appointment", "schedule", "reservation", "calendar"]),
+  };
+
+  const sorted = Object.entries(typeScores).sort((a, b) => b[1] - a[1]);
+  const appType = sorted[0][1] > 0 ? sorted[0][0] : "saas-tool";
+
+  const authSignals = [
+    "sign in", "signin", "login", "log in", "sign up", "signup",
+    "register", "get started", "free trial", "start free", "dashboard",
+    "your account", "my account", "portal",
+  ];
+  const hasLoginFromSignals = authSignals.some((s) => combined.includes(s));
+  // Dashboard-analytics and SaaS tools almost always require authentication
+  const hasLoginFromType = ["dashboard-analytics", "saas-tool"].includes(appType) && typeScores[appType] > 0;
+  const hasLogin = hasLoginFromSignals || hasLoginFromType;
+  const inferredButtons = inferButtons(appType, hasLogin);
+  const userFlows = generateFlowsFromHeuristics(appType, hasLogin, title, url);
+
+  console.log(`[ANALYZER] Heuristic result — type: ${appType}, hasLogin: ${hasLogin}`);
+
+  return {
+    title: title || extractDomainName(url),
+    description: metaDesc,
+    appType,
+    hasLogin,
+    hasChat: combined.includes("chat") || combined.includes("ai assistant"),
+    hasForms: hasLogin,
+    buttons: inferredButtons,
+    inputs: hasLogin ? ["Email", "Password"] : [],
+    textareas: [],
+    headings: title ? [title] : [],
+    cards: [],
+    routes: ["/"],
+    userFlows,
+    crawlMethod: "heuristic",
+    heuristicNote: `Headless browser unavailable — analysis based on page title, meta tags, and URL. Title: "${title}"`,
+  };
+}
+
+async function extractFromSparseHtml(html: string, url: string): Promise<Omit<SiteAnalysis, "appUrl" | "crawlDurationMs">> {
+  const $ = cheerio.load(html);
+
+  const title =
+    $("title").text().trim() ||
+    ($("meta[property='og:title']").attr("content") as string)?.trim() ||
+    "";
+
+  const metaDesc =
+    ($("meta[name='description']").attr("content") as string)?.trim() ||
+    ($("meta[property='og:description']").attr("content") as string)?.trim() ||
+    "";
+
+  const ogType = ($("meta[property='og:type']").attr("content") as string) || "";
+
+  console.log("[ANALYZER] Sparse HTML — title:", title, "| desc:", metaDesc.substring(0, 80));
+
+  return runHeuristics(url, title, metaDesc, ogType);
+}
+
 // ─── Minimal fallback ──────────────────────────────────────────────────────────
 
 function buildMinimalAnalysis(appUrl: string): SiteAnalysis {
@@ -343,14 +533,26 @@ export async function analyzeSite(appUrl: string): Promise<SiteAnalysis> {
   let subRouteHtml = "";
   let crawlMethod = "unknown";
 
-  try {
-    const result = await crawlUrl(appUrl);
-    primaryHtml = result.html;
-    crawlMethod = result.method;
-    console.log(`[ANALYZER] Primary crawl complete via ${crawlMethod} (${primaryHtml.length} bytes)`);
-  } catch (err: any) {
-    console.error("[ANALYZER] Primary crawl failed:", err.message);
-    return buildMinimalAnalysis(appUrl);
+  const result = await crawlUrl(appUrl);
+  primaryHtml = result.html;
+  crawlMethod = result.method;
+  console.log(`[ANALYZER] Primary crawl complete via ${crawlMethod} (${primaryHtml.length} bytes)`);
+
+  // If headless failed but we have sparse HTML — use heuristic path
+  if (crawlMethod === "heuristic" || (crawlMethod === "failed" && primaryHtml.length > 50)) {
+    const heuristic = await extractFromSparseHtml(primaryHtml || result.sparseHtml || "", appUrl);
+    return {
+      ...heuristic,
+      appUrl,
+      crawlDurationMs: Date.now() - startTime,
+    };
+  }
+
+  // Complete failure — minimal fallback
+  if (!primaryHtml || primaryHtml.length < 50) {
+    console.log("[ANALYZER] No HTML available — using URL-only heuristics");
+    const heuristic = runHeuristics(appUrl, extractDomainName(appUrl), "", "");
+    return { ...heuristic, appUrl, crawlDurationMs: Date.now() - startTime };
   }
 
   const $primary = cheerio.load(primaryHtml);
